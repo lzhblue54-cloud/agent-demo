@@ -8,9 +8,19 @@
 
 待填写。
 
-## 运行方式
+## 使用方式
 
-待填写。
+单轮问答：
+
+```powershell
+python -m app.chat "问题"
+```
+
+交互式多轮对话：
+
+```powershell
+python -m app.chat
+```
 
 ## 工具说明
 

@@ -22,6 +22,14 @@ TOOL_FUNCTIONS: dict[str, ToolFunction] = {
     "send_email": send_email,
 }
 
+SYSTEM_PROMPT = """你是一个命令行助手，可以查询天气、发送邮件。
+只能陈述工具返回的事实，不要补充工具未提供的建议或数据。
+缺少必填参数（如收件人邮箱）时，先追问用户，不要猜测或编造。
+用户询问当前上下文中不存在的过去内容时，明确回答不知道，不要把当前问题当作过去内容。
+工具返回失败时，如实告知失败原因，不得声称已完成。
+发送邮件属于副作用操作，执行前必须由用户确认；代码层已实现确认，不要绕过。
+用简洁中文回答。"""
+
 
 def _execute_tool(name: str, raw_arguments: str) -> tuple[str, str]:
     """解析并执行工具，返回用于日志的参数和给模型的结果文本。"""
@@ -57,48 +65,41 @@ def _execute_tool(name: str, raw_arguments: str) -> tuple[str, str]:
         return display_arguments, f"工具执行失败（{type(exc).__name__}）：{detail or '无详细信息'}"
 
 
-def _configure_stdout() -> None:
-    """尽可能将控制台输出切换为 UTF-8，避免中文乱码。"""
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if reconfigure is not None:
-        try:
-            reconfigure(encoding="utf-8")
-        except (OSError, ValueError):
-            # 某些被重定向或包装的输出流不支持重新配置编码。
-            pass
+def _configure_console_encoding() -> None:
+    """尽可能将控制台输入输出切换为 UTF-8，避免中文乱码。"""
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                # 某些被重定向或包装的流不支持重新配置编码。
+                pass
 
 
-def main() -> int:
-    """读取一条用户输入，运行最多十轮模型与工具交互。"""
-    _configure_stdout()
+def _handle_error(exc: Exception) -> int:
+    """按异常类型输出中文提示并返回失败退出码。"""
+    if isinstance(exc, AuthenticationError):
+        print("认证失败，请检查 LLM_API_KEY")
+    elif isinstance(exc, APIConnectionError):
+        print("无法连接模型服务，请检查网络或 LLM_BASE_URL")
+    elif isinstance(exc, RateLimitError):
+        print("请求过于频繁或额度不足")
+    else:
+        # 保留诊断信息，同时限制长度，避免输出过长的异常内容。
+        detail = str(exc).strip().replace("\n", " ")[:200]
+        print(f"发生错误（{type(exc).__name__}）：{detail or '无详细信息'}")
+    return 1
 
-    if len(sys.argv) < 2:
-        print('用法：python -m app.chat "你的问题"')
-        return 2
 
-    # 从当前文件位置推导项目根目录，加载根目录下的 .env。
-    project_root = Path(__file__).resolve().parent.parent
-    load_dotenv(project_root / ".env")
-
-    required = {
-        "LLM_API_KEY": os.getenv("LLM_API_KEY"),
-        "LLM_BASE_URL": os.getenv("LLM_BASE_URL"),
-        "MODEL": os.getenv("MODEL"),
-    }
-    missing = [name for name, value in required.items() if not value]
-    if missing:
-        print(f"缺少必需的环境变量：{', '.join(missing)}")
-        return 2
-
-    messages = [{"role": "user", "content": " ".join(sys.argv[1:])}]
+def _run_tool_loop(
+    client: OpenAI, model: str, messages: list[dict[str, object]]
+) -> int:
+    """运行一轮用户请求对应的模型与工具循环。"""
     try:
-        client = OpenAI(
-            api_key=required["LLM_API_KEY"],
-            base_url=required["LLM_BASE_URL"],
-        )
         for _ in range(10):
             response = client.chat.completions.create(
-                model=required["MODEL"],
+                model=model,
                 messages=messages,
                 tools=[WEATHER_TOOL_SCHEMA, SEND_EMAIL_TOOL_SCHEMA],
             )
@@ -106,6 +107,7 @@ def main() -> int:
             tool_calls = assistant_message.tool_calls
 
             if not tool_calls:
+                messages.append(assistant_message.model_dump(exclude_unset=True))
                 print(assistant_message.content or "")
                 return 0
 
@@ -130,17 +132,83 @@ def main() -> int:
 
         print("超过最大工具调用轮数，已中断")
         return 1
-    except AuthenticationError:
-        print("认证失败，请检查 LLM_API_KEY")
-    except APIConnectionError:
-        print("无法连接模型服务，请检查网络或 LLM_BASE_URL")
-    except RateLimitError:
-        print("请求过于频繁或额度不足")
     except Exception as exc:
-        # 保留诊断信息，同时限制长度，避免输出过长的异常内容。
-        detail = str(exc).strip().replace("\n", " ")[:200]
-        print(f"发生错误（{type(exc).__name__}）：{detail or '无详细信息'}")
-    return 1
+        return _handle_error(exc)
+
+
+def _new_messages() -> list[dict[str, object]]:
+    """创建只包含系统提示的全新上下文。"""
+    return [{"role": "system", "content": SYSTEM_PROMPT}]
+
+
+def _run_repl(client: OpenAI, model: str) -> int:
+    """运行共享上下文的交互式多轮对话。"""
+    messages = _new_messages()
+    print("输入问题，/exit 退出，/reset 清空上下文")
+
+    while True:
+        try:
+            user_input = input("你> ")
+        except EOFError:
+            print()
+            return 0
+
+        command = user_input.strip().lower()
+        if command in {"/exit", "/quit"}:
+            return 0
+        if command == "/reset":
+            messages = _new_messages()
+            print("上下文已清空")
+            continue
+        if not user_input.strip():
+            continue
+
+        messages.append({"role": "user", "content": user_input})
+        status = _run_tool_loop(client, model, messages)
+        if status != 0:
+            return status
+
+
+def _main() -> int:
+    """加载配置，并根据命令行参数选择单轮或交互模式。"""
+    # 从当前文件位置推导项目根目录，加载根目录下的 .env。
+    project_root = Path(__file__).resolve().parent.parent
+    load_dotenv(project_root / ".env")
+
+    required = {
+        "LLM_API_KEY": os.getenv("LLM_API_KEY"),
+        "LLM_BASE_URL": os.getenv("LLM_BASE_URL"),
+        "MODEL": os.getenv("MODEL"),
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print(f"缺少必需的环境变量：{', '.join(missing)}")
+        return 2
+
+    try:
+        client = OpenAI(
+            api_key=required["LLM_API_KEY"],
+            base_url=required["LLM_BASE_URL"],
+        )
+    except Exception as exc:
+        return _handle_error(exc)
+
+    if len(sys.argv) < 2:
+        return _run_repl(client, required["MODEL"])
+
+    messages = _new_messages()
+    messages.append({"role": "user", "content": " ".join(sys.argv[1:])})
+    return _run_tool_loop(client, required["MODEL"], messages)
+
+
+def main() -> int:
+    """运行聊天程序，并在用户中断时安静退出。"""
+    _configure_console_encoding()
+    try:
+        return _main()
+    except KeyboardInterrupt:
+        print()
+        return 0
 
 
 if __name__ == "__main__":
