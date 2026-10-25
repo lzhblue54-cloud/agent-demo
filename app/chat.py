@@ -3,12 +3,24 @@
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, AuthenticationError, OpenAI, RateLimitError
 
-from .tools import WEATHER_TOOL_SCHEMA, get_weather
+from .tools import (
+    SEND_EMAIL_TOOL_SCHEMA,
+    WEATHER_TOOL_SCHEMA,
+    get_weather,
+    send_email,
+)
+
+ToolFunction = Callable[..., str]
+TOOL_FUNCTIONS: dict[str, ToolFunction] = {
+    "get_weather": get_weather,
+    "send_email": send_email,
+}
 
 
 def _execute_tool(name: str, raw_arguments: str) -> tuple[str, str]:
@@ -21,13 +33,25 @@ def _execute_tool(name: str, raw_arguments: str) -> tuple[str, str]:
     display_arguments = json.dumps(arguments, ensure_ascii=False)
     if not isinstance(arguments, dict):
         return display_arguments, "工具参数错误：参数必须是 JSON 对象"
-    if name != "get_weather":
-        return display_arguments, f"工具错误：未知工具 {name}"
+    tool_function = TOOL_FUNCTIONS.get(name)
+    if tool_function is None:
+        return display_arguments, f"未知工具 {name}"
 
     try:
-        city = arguments["city"]
-        result = get_weather(city)
-        return display_arguments, result
+        if name == "send_email":
+            # 在任何真实发送动作前，向用户完整展示待发内容并确认。
+            to = arguments["to"]
+            subject = arguments["subject"]
+            body = arguments["body"]
+            print("即将发送邮件")
+            print(f"收件人: {to}")
+            print(f"主题: {subject}")
+            print(f"正文: {body}")
+            confirmation = input("确认发送？(y/N)")
+            if confirmation.strip().lower() != "y":
+                return display_arguments, "用户取消发送，未发送任何邮件"
+
+        return display_arguments, tool_function(**arguments)
     except Exception as exc:
         detail = str(exc).strip().replace("\n", " ")[:200]
         return display_arguments, f"工具执行失败（{type(exc).__name__}）：{detail or '无详细信息'}"
@@ -76,7 +100,7 @@ def main() -> int:
             response = client.chat.completions.create(
                 model=required["MODEL"],
                 messages=messages,
-                tools=[WEATHER_TOOL_SCHEMA],
+                tools=[WEATHER_TOOL_SCHEMA, SEND_EMAIL_TOOL_SCHEMA],
             )
             assistant_message = response.choices[0].message
             tool_calls = assistant_message.tool_calls
