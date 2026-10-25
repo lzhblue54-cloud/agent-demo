@@ -94,10 +94,76 @@ def send_email(to: str, subject: str, body: str) -> str:
 
 
 def get_weather(city: str) -> str:
-    """返回用于验证工具调用流程的固定假天气数据。"""
-    if not isinstance(city, str):
-        raise TypeError("city 必须是字符串")
-    return f"{city}：晴，25℃，湿度 40%"
+    """通过 Open-Meteo 查询指定城市的当前天气。"""
+    weather_descriptions = {
+        0: "晴",
+        1: "主要晴朗",
+        2: "多云",
+        3: "阴",
+        45: "雾",
+        48: "雾",
+        51: "毛毛雨",
+        53: "毛毛雨",
+        55: "毛毛雨",
+        61: "雨",
+        63: "雨",
+        65: "雨",
+        71: "雪",
+        73: "雪",
+        75: "雪",
+        80: "阵雨",
+        81: "阵雨",
+        82: "阵雨",
+        95: "雷暴",
+        96: "雷暴伴冰雹",
+        99: "雷暴伴冰雹",
+    }
+
+    try:
+        geocoding_response = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={
+                "name": city,
+                "count": 1,
+                "language": "zh",
+                "format": "json",
+            },
+            timeout=15,
+        )
+        geocoding_response.raise_for_status()
+        results = geocoding_response.json().get("results", [])
+        if not results:
+            return f"查询失败：找不到城市 {city}"
+
+        location = results[0]
+        location_name = location["name"]
+        latitude = location["latitude"]
+        longitude = location["longitude"]
+
+        weather_response = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": latitude,
+                "longitude": longitude,
+                "current": (
+                    "temperature_2m,relative_humidity_2m,weather_code"
+                ),
+                "timezone": "auto",
+            },
+            timeout=15,
+        )
+        weather_response.raise_for_status()
+        current = weather_response.json()["current"]
+        temperature = float(current["temperature_2m"])
+        humidity = current["relative_humidity_2m"]
+        weather_code = int(current["weather_code"])
+        description = weather_descriptions.get(
+            weather_code, f"未知天气({weather_code})"
+        )
+        return f"{location_name}：{description}，{temperature:.1f}℃，湿度 {humidity}%"
+    except Exception as exc:
+        detail = str(exc).strip().replace("\n", " ")[:200]
+        return f"查询失败：{type(exc).__name__} {detail or '无详细信息'}"
 
 
 def search_web(query: str, count: int = 5) -> str:
