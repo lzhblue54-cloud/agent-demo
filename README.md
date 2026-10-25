@@ -24,7 +24,9 @@ python -m app.chat
 
 ## 工具说明
 
-待填写。
+- `get_weather`：查询指定城市的固定假天气数据。
+- `send_email`：经用户确认后，通过 Resend 发送邮件。
+- `search_web`：通过 Tavily Search API 联网搜索最新信息。
 
 ## 开发里程碑
 
