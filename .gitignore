@@ -3,3 +3,11 @@
 __pycache__/
 *.pyc
 .idea/
+.pytest_cache/
+.ruff_cache/
+.sessions/
+*.egg-info/
+build/
+dist/
+acl-recovery/
+chat.cmd

@@ -1,8 +1,6 @@
-"""CLI 入口占位模块。"""
+"""包级 CLI 入口（支持 python -m app）。"""
 
-# TODO(M0): 保留包级入口，后续接入完整聊天流程。
 from .chat import main
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
