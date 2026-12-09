@@ -1,10 +1,12 @@
-# AipoLabs 命令行 Agent
+# Zero-Framework CLI Agent
+
+[![CI](https://github.com/lzhblue54-cloud/agent-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/lzhblue54-cloud/agent-demo/actions/workflows/ci.yml)
 
 一个从零实现的命令行 AI Agent：支持多轮对话，能自主调用工具查询真实天气、
 联网搜索最新信息，并在用户确认后真实发送邮件。
 
-项目不使用 LangChain / LangGraph 等 agent 框架，工具调用循环由约 100 行代码手写完成，
-便于观察和理解 agent 的完整决策过程。
+项目不使用 LangChain / LangGraph 等重型 Agent 框架，核心工具调用循环由纯 Python 手写完成，
+便于直接观察、评测和演进 Agent 的完整决策与执行链路。
 
 ## 功能特性
 
@@ -19,12 +21,13 @@
 
 | 层 | 选型 | 说明 |
 | --- | --- | --- |
-| 语言 | Python 3.14 | 仅使用标准库 + 少量第三方包 |
-| 模型接口 | `openai` SDK | DeepSeek 提供 OpenAI 兼容协议 |
+| 语言 | Python 3.12+ | 基于 `pyproject.toml`（PEP 621）管理依赖与入口（开发验证为 3.14） |
+| 模型接口 | `openai` SDK | 对接 DeepSeek 等 OpenAI 兼容协议 |
 | 模型 | `deepseek-chat` | `base_url = https://api.deepseek.com/v1` |
 | HTTP | `requests` | 调用三个外部 API |
 | 配置 | `python-dotenv` | 从 `.env` 读取密钥 |
-| Agent 框架 | **无** | 手写 while 循环 + function calling |
+| 质量与测试 | `ruff` + `pytest` | 静态检查、无网络 Mock 单测与 GitHub Actions CI |
+| Agent 框架 | **无** | 手写工具调用循环 + function calling |
 
 ## 架构
 
@@ -78,11 +81,11 @@
 ### 2. 安装
 
 ```powershell
-git clone <仓库地址>
+git clone https://github.com/lzhblue54-cloud/agent-demo.git
 cd agent-demo
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install -e ".[dev]"
 ```
 
 ### 3. 配置
@@ -108,10 +111,10 @@ TAVILY_API_KEY=tvly-...
 python -m app.chat "北京天气怎么样"
 ```
 
-交互式多轮对话：
+交互式多轮对话（也可直接使用 `python -m app` 或安装后的 `agent-chat` 命令）：
 
 ```powershell
-python -m app.chat
+python -m app
 ```
 
 | 输入 | 行为 |
@@ -165,8 +168,8 @@ python -m app.chat
 
 ## 设计取舍
 
-- **不用框架**：48 小时内的目标是把"模型决策 → 工具执行 → 结果回填"跑通。
-  框架会隐藏这条链路，出问题时反而难定位。手写循环约 100 行，且便于在 README 中解释。
+- **不用框架**：聚焦把"模型决策 → 工具执行 → 结果回填"的核心链路完全掌控在手写代码中。
+  重型框架会隐藏状态流转细节，出问题时反而难定位；手写循环更透明、可控且易于观测。
 - **确认放在代码层，而不是提示词**：提示词可以被诱导，代码不会。副作用操作的安全边界
   应该由程序保证。
 - **工具与供应商解耦**：`search_web` 只依赖"接收 query、返回结果列表"的 HTTP 契约。
@@ -178,8 +181,11 @@ python -m app.chat
 
 ```
 agent-demo/
+├── .github/
+│   └── workflows/
+│       └── ci.yml       # ruff + pytest 自动化检查
 ├── app/
-│   ├── __init__.py
+│   ├── __init__.py      # 包初始化
 │   ├── __main__.py      # python -m app 入口
 │   ├── chat.py          # 配置加载、模型调用、工具循环、REPL
 │   └── tools.py         # 工具 JSON Schema 与实现
@@ -188,35 +194,32 @@ agent-demo/
 │   └── test_tools.py    # 工具格式化与错误分支（不访问真实网络）
 ├── .env.example
 ├── .gitignore
-├── requirements.txt
-└── SPEC.md              # 需求规格与验收标准
+├── DESIGN.md            # 架构设计与安全不变量文档
+├── ROADMAP.md           # M5 → M9 升级路线图与教学指南
+├── pyproject.toml       # PEP 621 项目配置、依赖与工具链设置
+└── requirements.txt
 ```
 
-## 测试
+## 测试与检查
 
 ```powershell
-python -m unittest discover -s tests -v
+ruff check .
+pytest -v
 ```
 
-测试使用 `unittest` 与 `unittest.mock`，不访问真实外部服务，也不消耗 API 额度。
+同时也兼容标准库命令 `python -m unittest discover -s tests -v`。测试使用 `unittest.mock`，不访问真实外部服务，也不消耗 API 额度。
 
-## 已知限制
+## 已知限制与后续演进
+
+当前处于 **v0.1.0 + M5 工程基线**，后续计划中的异步流式引擎、多工具并发、上下文压缩、JSONL 持久化、结构化 Trace 与安全策略引擎等升级详见 [ROADMAP.md](ROADMAP.md)。
 
 - **单用户**：无鉴权、无会话隔离，仅适合本地 CLI 使用
-- **无持久化**：退出即丢失上下文，没有会话存储
-- **上下文无限增长**：长对话会持续消耗 token，未做摘要或截断
-- **无重试**：外部 API 失败后由用户手动重试，未实现指数退避
-- **无成本统计**：未统计 token 与调用次数
+- **无持久化**：退出即丢失上下文，没有会话存储（将在 M7 解决）
+- **上下文无限增长**：长对话会持续消耗 token，未做摘要或截断（将在 M7 解决）
+- **无重试**：外部 API 失败后由用户手动重试，未实现指数退避（将在 M8 解决）
+- **无成本统计**：未统计 token 与调用次数（将在 M8 解决）
 - **邮件仅能发往注册邮箱**：受 Resend 免费档限制，需验证域名后才能发给他人
 - **天气仅当前时刻**：Open-Meteo 未接入预报接口
-
-## 后续可扩展
-
-- 增加 `fetch_url` 工具，读取整页正文（Tavily extract 或 requests + 正文提取）
-- 把工具按 MCP 协议暴露为 MCP Server，供任意客户端调用
-- 接入 Telegram / Slack，替换 CLI 作为交互层
-- 上下文超过阈值时自动摘要，控制 token 成本
-- 增加评测集：固定 20 条用例，统计工具选择与参数抽取的准确率
 
 ## 开发里程碑
 
@@ -224,10 +227,11 @@ python -m unittest discover -s tests -v
 | --- | --- |
 | M0 | 项目骨架、配置校验、退出码 |
 | M1 | 单轮对话，接入 DeepSeek |
-| M2 | 工具调用循环 + 假天气工具 |
+| M2 | 工具调用循环 + 天气工具 |
 | M3 | Resend 真实发信 + 代码层确认 |
-| M4 | system prompt 约束 + 多轮 REPL |
-| 扩展 | Tavily 联网搜索、Open-Meteo 真实天气、单元测试 |
+| M4 | system prompt 约束 + 多轮 REPL、Tavily 搜索、Open-Meteo 天气与单测 |
+| M5 | 仓库卫生清理、PEP 621 `pyproject.toml`、`ruff` + `pytest` 与 GitHub Actions CI |
+| M6–M9 | 详见 [ROADMAP.md](ROADMAP.md) |
 
 ## License
 
