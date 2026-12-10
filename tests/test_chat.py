@@ -3,7 +3,7 @@
 import io
 import os
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -92,3 +92,63 @@ def test_chat_module_preserves_backward_compatible_exports() -> None:
     assert callable(chat.main)
     assert chat._new_messages()[0]["role"] == "system"
     assert "命令行助手" in chat.SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_prompt_line_uses_prompt_session_when_provided() -> None:
+    fake_session = SimpleNamespace(prompt_async=AsyncMock(return_value="北京天气"))
+    with patch("builtins.input", side_effect=AssertionError("should not call input")):
+        text = await cli._prompt_line("你> ", session=fake_session)  # type: ignore[arg-type]
+
+    assert text == "北京天气"
+    fake_session.prompt_async.assert_awaited_once_with("你> ")
+
+
+@pytest.mark.asyncio
+async def test_prompt_line_uses_prompt_toolkit_when_interactive_tty() -> None:
+    fake_instance = SimpleNamespace(prompt_async=AsyncMock(return_value="y"))
+    with (
+        patch("app.cli._is_interactive_tty", return_value=True),
+        patch("app.cli.PromptSession", return_value=fake_instance) as session_cls,
+        patch("builtins.input", side_effect=AssertionError("should not call input")),
+    ):
+        text = await cli._prompt_line("确认发送？(y/N) ")
+
+    assert text == "y"
+    session_cls.assert_called_once_with()
+    fake_instance.prompt_async.assert_awaited_once_with("确认发送？(y/N) ")
+
+
+@pytest.mark.asyncio
+async def test_run_repl_handles_reset_and_exit_with_prompt_session() -> None:
+    fake_session = SimpleNamespace(prompt_async=AsyncMock(side_effect=["/reset", "/exit"]))
+    engine = AgentEngine(
+        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace())),
+        "test-model",
+        ToolRegistry(),
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        exit_code = await cli._run_repl(engine, session=fake_session)  # type: ignore[arg-type]
+
+    assert exit_code == 0
+    assert "上下文已清空" in stdout.getvalue()
+    assert fake_session.prompt_async.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), EOFError()])
+async def test_run_repl_exits_cleanly_on_keyboard_interrupt_and_eof(
+    exc: BaseException,
+) -> None:
+    fake_session = SimpleNamespace(prompt_async=AsyncMock(side_effect=exc))
+    engine = AgentEngine(
+        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace())),
+        "test-model",
+        ToolRegistry(),
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO):
+        exit_code = await cli._run_repl(engine, session=fake_session)  # type: ignore[arg-type]
+
+    assert exit_code == 0

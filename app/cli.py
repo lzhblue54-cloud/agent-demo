@@ -9,6 +9,8 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
+from prompt_toolkit import PromptSession
+from prompt_toolkit.history import InMemoryHistory
 
 from .engine import AgentEngine, new_messages
 from .events import (
@@ -24,8 +26,8 @@ from .tools import build_default_registry
 
 
 def _configure_console_encoding() -> None:
-    """尽可能将控制台输入输出切换为 UTF-8，避免中文乱码。"""
-    for stream in (sys.stdin, sys.stdout):
+    """尽可能将控制台输出切换为 UTF-8，避免中文乱码，同时不干扰交互式 stdin。"""
+    for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             try:
@@ -33,6 +35,26 @@ def _configure_console_encoding() -> None:
             except (OSError, ValueError):
                 # 某些被重定向或包装的流不支持重新配置编码。
                 pass
+
+
+def _is_interactive_tty() -> bool:
+    """判断标准输入输出是否均为真实交互式终端。"""
+    return bool(
+        getattr(sys.stdin, "isatty", lambda: False)()
+        and getattr(sys.stdout, "isatty", lambda: False)()
+    )
+
+
+async def _prompt_line(
+    prompt: str, *, session: PromptSession[str] | None = None
+) -> str:
+    """在真实终端下使用 prompt_toolkit 异步读取一行，否则退回内置 input。"""
+    if session is not None:
+        return await session.prompt_async(prompt)
+    if _is_interactive_tty():
+        local_session: PromptSession[str] = PromptSession()
+        return await local_session.prompt_async(prompt)
+    return await asyncio.to_thread(input, prompt)
 
 
 async def cli_approval_handler(name: str, arguments: dict[str, object]) -> bool:
@@ -48,7 +70,7 @@ async def cli_approval_handler(name: str, arguments: dict[str, object]) -> bool:
         print(f"即将执行受限工具 {name}：\n{formatted}")
         prompt = "确认执行？(y/N) "
 
-    confirmation = await asyncio.to_thread(input, prompt)
+    confirmation = await _prompt_line(prompt)
     return confirmation.strip().lower() == "y"
 
 
@@ -104,15 +126,24 @@ async def render_turn(
     return 0
 
 
-async def _run_repl(engine: AgentEngine, *, show_reasoning: bool = False) -> int:
+async def _run_repl(
+    engine: AgentEngine,
+    *,
+    show_reasoning: bool = False,
+    session: PromptSession[str] | None = None,
+) -> int:
     """运行共享上下文的交互式多轮对话。"""
     messages = new_messages()
+    active_session = session
+    if active_session is None and _is_interactive_tty():
+        active_session = PromptSession(history=InMemoryHistory())
+
     print("输入问题，/exit 退出，/reset 清空上下文")
 
     while True:
         try:
-            user_input = await asyncio.to_thread(input, "你> ")
-        except EOFError:
+            user_input = await _prompt_line("你> ", session=active_session)
+        except (EOFError, KeyboardInterrupt):
             print()
             return 0
 
