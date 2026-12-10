@@ -1,4 +1,4 @@
+httpx
 openai
 pydantic
 python-dotenv
-requests
