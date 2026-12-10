@@ -2,6 +2,7 @@
 
 import io
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ import pytest
 from app import chat, cli
 from app.engine import AgentEngine, new_messages
 from app.registry import ToolRegistry
+from app.session import SessionStore
 
 
 class _SimpleStream:
@@ -120,7 +122,9 @@ async def test_prompt_line_uses_prompt_toolkit_when_interactive_tty() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_repl_handles_reset_and_exit_with_prompt_session() -> None:
+async def test_run_repl_handles_reset_and_exit_with_prompt_session(
+    tmp_path: Path,
+) -> None:
     fake_session = SimpleNamespace(prompt_async=AsyncMock(side_effect=["/reset", "/exit"]))
     engine = AgentEngine(
         SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace())),
@@ -129,7 +133,11 @@ async def test_run_repl_handles_reset_and_exit_with_prompt_session() -> None:
     )
 
     with patch("sys.stdout", new_callable=io.StringIO) as stdout:
-        exit_code = await cli._run_repl(engine, session=fake_session)  # type: ignore[arg-type]
+        exit_code = await cli._run_repl(
+            engine,
+            session=fake_session,  # type: ignore[arg-type]
+            store=SessionStore(tmp_path),
+        )
 
     assert exit_code == 0
     assert "上下文已清空" in stdout.getvalue()
@@ -140,6 +148,7 @@ async def test_run_repl_handles_reset_and_exit_with_prompt_session() -> None:
 @pytest.mark.parametrize("exc", [KeyboardInterrupt(), EOFError()])
 async def test_run_repl_exits_cleanly_on_keyboard_interrupt_and_eof(
     exc: BaseException,
+    tmp_path: Path,
 ) -> None:
     fake_session = SimpleNamespace(prompt_async=AsyncMock(side_effect=exc))
     engine = AgentEngine(
@@ -149,6 +158,88 @@ async def test_run_repl_exits_cleanly_on_keyboard_interrupt_and_eof(
     )
 
     with patch("sys.stdout", new_callable=io.StringIO):
-        exit_code = await cli._run_repl(engine, session=fake_session)  # type: ignore[arg-type]
+        exit_code = await cli._run_repl(
+            engine,
+            session=fake_session,  # type: ignore[arg-type]
+            store=SessionStore(tmp_path),
+        )
 
     assert exit_code == 0
+
+
+def test_parse_args_supports_resume_and_show_reasoning() -> None:
+    show, resume, parts = cli._parse_args(["--show-reasoning", "--resume", "last"])
+    assert show is True
+    assert resume == "last"
+    assert parts == []
+
+    show2, resume2, parts2 = cli._parse_args(["--resume=s-1", "继续追问"])
+    assert show2 is False
+    assert resume2 == "s-1"
+    assert parts2 == ["继续追问"]
+
+    with pytest.raises(ValueError):
+        cli._parse_args(["--resume"])
+
+
+def test_main_returns_exit_code_2_when_resume_session_missing(tmp_path: Path) -> None:
+    with (
+        patch("app.cli.load_dotenv"),
+        patch.dict(
+            os.environ,
+            {
+                "LLM_API_KEY": "k",
+                "LLM_BASE_URL": "https://api.example.com/v1",
+                "MODEL": "m",
+            },
+            clear=True,
+        ),
+        patch("app.cli.SessionStore", return_value=SessionStore(tmp_path)),
+        patch("sys.stdout", new_callable=io.StringIO) as stdout,
+    ):
+        exit_code = cli.main(["--resume", "last"])
+
+    assert exit_code == 2
+    assert "暂无可恢复的历史会话" in stdout.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_run_repl_sessions_and_compact_commands(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    sid = store.create_session(
+        session_id="20261210-120000-abcd",
+        initial_messages=new_messages(),
+    )
+    store.append_message(sid, {"role": "user", "content": "第一轮"})
+    store.append_message(sid, {"role": "assistant", "content": "第一轮回复" + ("内容" * 30)})
+    store.append_message(sid, {"role": "user", "content": "第二轮"})
+    store.append_message(sid, {"role": "assistant", "content": "第二轮回复"})
+
+    async def fake_summarizer(_existing: str | None, _older: list[list[dict[str, object]]]) -> str:
+        return "已完成第一轮问答"
+
+    engine = AgentEngine(
+        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace())),
+        "test-model",
+        ToolRegistry(),
+        summarizer=fake_summarizer,
+    )
+    fake_session = SimpleNamespace(
+        prompt_async=AsyncMock(side_effect=["/sessions", "/compact", "/exit"])
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        exit_code = await cli._run_repl(
+            engine,
+            session=fake_session,  # type: ignore[arg-type]
+            store=store,
+            resume_id=sid,
+            initial_messages=store.load_messages(sid),
+        )
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert sid in output
+    assert "[context] 已压缩（滚动摘要）" in output
+    reloaded = store.load_messages(sid)
+    assert any("已完成第一轮问答" in str(m.get("content", "")) for m in reloaded)

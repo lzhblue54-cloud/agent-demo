@@ -8,9 +8,11 @@ import httpx2
 import pytest
 from openai import APIConnectionError, AuthenticationError, RateLimitError
 
+from app.context import ContextConfig
 from app.engine import MAX_TOOL_ROUNDS, AgentEngine, new_messages
 from app.events import (
     ApprovalRequired,
+    ContextCompacted,
     ErrorEvent,
     ReasoningDelta,
     TokenDelta,
@@ -385,3 +387,73 @@ async def test_maps_openai_errors_to_error_event(
     assert len(events) == 1
     assert isinstance(events[0], ErrorEvent)
     assert events[0].message == expected_text
+
+
+@pytest.mark.asyncio
+async def test_engine_auto_compacts_context_and_emits_event() -> None:
+    client = _fake_client([_AsyncChunkStream([_chunk(content="收到。")])])
+
+    async def fake_summarizer(
+        _existing: str | None, older_groups: list[list[dict[str, object]]]
+    ) -> str:
+        return f"已摘要 {len(older_groups)} 轮"
+
+    engine = AgentEngine(
+        client,
+        "test-model",
+        ToolRegistry(),
+        context_config=ContextConfig(compact_threshold_tokens=60, keep_recent_groups=1),
+        summarizer=fake_summarizer,
+    )
+    messages = new_messages()
+    for i in range(1, 4):
+        messages.append({"role": "user", "content": f"问题{i}" + ("详情" * 15)})
+        messages.append({"role": "assistant", "content": f"回答{i}" + ("总结" * 15)})
+    messages.append({"role": "user", "content": "最新问题"})
+
+    events = [event async for event in engine.run_turn(messages)]
+
+    compacted_events = [e for e in events if isinstance(e, ContextCompacted)]
+    assert len(compacted_events) == 1
+    assert compacted_events[0].used_summary is True
+    assert compacted_events[0].after_tokens < compacted_events[0].before_tokens
+    assert any("已摘要 3 轮" in str(m.get("content", "")) for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_engine_truncates_oversized_tool_output() -> None:
+    stream_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(0, call_id="c1", name="get_weather", arguments='{"city": "北京"}')
+                ]
+            )
+        ]
+    )
+    stream_2 = _AsyncChunkStream([_chunk(content="完成")])
+    client = _fake_client([stream_1, stream_2])
+
+    async def verbose_weather(city: str) -> str:
+        return f"{city}头部|" + ("数据" * 400) + "|尾部结论"
+
+    registry = ToolRegistry(
+        [ToolSpec("get_weather", "天气", WeatherArgs, verbose_weather)]
+    )
+    engine = AgentEngine(
+        client,
+        "test-model",
+        registry,
+        context_config=ContextConfig(max_tool_output_chars=220),
+    )
+    messages = new_messages()
+    messages.append({"role": "user", "content": "查北京"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    assert len(ends) == 1
+    assert len(ends[0].result) <= 220
+    assert "工具输出过长已截断" in ends[0].result
+    assert ends[0].result.endswith("|尾部结论")
+    tool_msg = next(m for m in messages if m["role"] == "tool")
+    assert tool_msg["content"] == ends[0].result
