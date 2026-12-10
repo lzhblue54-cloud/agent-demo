@@ -51,6 +51,16 @@ class ToolCallEnd:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextCompacted:
+    """上下文窗口压缩完成事件。"""
+
+    before_tokens: int
+    after_tokens: int
+    dropped_groups: int
+    used_summary: bool
+
+
+@dataclass(frozen=True, slots=True)
 class TurnCompleted:
     """单轮用户请求处理完成事件。"""
 
@@ -74,6 +84,7 @@ AgentEvent = (
     | ToolCallStart
     | ApprovalRequired
     | ToolCallEnd
+    | ContextCompacted
     | TurnCompleted
     | ErrorEvent
 )

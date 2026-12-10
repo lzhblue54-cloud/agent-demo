@@ -8,10 +8,19 @@ from typing import Literal
 
 from openai import APIConnectionError, AsyncOpenAI, AuthenticationError, RateLimitError
 
+from .context import (
+    CompactionResult,
+    ContextConfig,
+    SummaryFn,
+    build_llm_summarizer,
+    compact_messages,
+    truncate_tool_output,
+)
 from .events import (
     AgentEvent,
     ApprovalHandler,
     ApprovalRequired,
+    ContextCompacted,
     ErrorEvent,
     ReasoningDelta,
     TokenDelta,
@@ -160,11 +169,32 @@ class AgentEngine:
         registry: ToolRegistry,
         *,
         max_tool_rounds: int = MAX_TOOL_ROUNDS,
+        context_config: ContextConfig | None = None,
+        summarizer: SummaryFn | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.registry = registry
         self.max_tool_rounds = max_tool_rounds
+        self.context_config = context_config or ContextConfig()
+        self.summarizer = summarizer or build_llm_summarizer(client, model)
+
+    async def compact(
+        self,
+        messages: list[dict[str, object]],
+        *,
+        force: bool = False,
+    ) -> CompactionResult:
+        """检查并执行上下文压缩，压缩发生时原地更新 messages 列表。"""
+        compacted, result = await compact_messages(
+            messages,
+            config=self.context_config,
+            summarizer=self.summarizer,
+            force=force,
+        )
+        if result.compacted:
+            messages[:] = compacted
+        return result
 
     async def run_turn(
         self,
@@ -177,6 +207,15 @@ class AgentEngine:
         ttft_ms: float | None = None
 
         try:
+            compaction = await self.compact(messages, force=False)
+            if compaction.compacted:
+                yield ContextCompacted(
+                    before_tokens=compaction.before_tokens,
+                    after_tokens=compaction.after_tokens,
+                    dropped_groups=compaction.dropped_groups,
+                    used_summary=compaction.used_summary,
+                )
+
             for round_index in range(1, self.max_tool_rounds + 1):
                 stream = await self.client.chat.completions.create(
                     model=self.model,
@@ -316,11 +355,15 @@ class AgentEngine:
 
                 batch_results = await batch_task
                 for call, display_args, result, duration_ms, ok in batch_results:
+                    stored_result = truncate_tool_output(
+                        result,
+                        max_chars=self.context_config.max_tool_output_chars,
+                    )
                     yield ToolCallEnd(
                         call_id=call.id,
                         name=call.name,
                         arguments=display_args,
-                        result=result,
+                        result=stored_result,
                         duration_ms=duration_ms,
                         ok=ok,
                     )
@@ -328,7 +371,7 @@ class AgentEngine:
                         {
                             "role": "tool",
                             "tool_call_id": call.id,
-                            "content": result,
+                            "content": stored_result,
                         }
                     )
 
