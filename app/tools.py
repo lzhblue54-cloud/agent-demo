@@ -1,17 +1,22 @@
-"""模型可调用的工具 schema 与实现。"""
+"""异步工具实现、Pydantic v2 参数模型与默认注册表构建。"""
 
 import os
+from functools import partial
+from typing import Annotated
 
-import requests
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from .registry import ToolRegistry, ToolSpec
 
 RESEND_API_URL = "https://api.resend.com/emails"
 TAVILY_API_URL = "https://api.tavily.com/search"
 GEOCODING_API_URL = "https://geocoding-api.open-meteo.com/v1/search"
 WEATHER_API_URL = "https://api.open-meteo.com/v1/forecast"
 
-EMAIL_TIMEOUT_SECONDS = 20
-SEARCH_TIMEOUT_SECONDS = 20
-WEATHER_TIMEOUT_SECONDS = 15
+EMAIL_TIMEOUT_SECONDS = 20.0
+SEARCH_TIMEOUT_SECONDS = 20.0
+WEATHER_TIMEOUT_SECONDS = 15.0
 SEARCH_MIN_SCORE = 0.1
 
 WEATHER_DESCRIPTIONS = {
@@ -38,74 +43,54 @@ WEATHER_DESCRIPTIONS = {
     99: "雷暴伴冰雹",
 }
 
-WEATHER_TOOL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "查询指定城市的当前天气",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "city": {"type": "string", "description": "城市名称"},
-            },
-            "required": ["city"],
-            "additionalProperties": False,
-        },
-    },
-}
-
-SEND_EMAIL_TOOL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "send_email",
-        "description": "发送一封邮件（需要用户明确给出收件人、主题、正文）",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "to": {"type": "string", "description": "收件人邮箱"},
-                "subject": {"type": "string", "description": "邮件主题"},
-                "body": {"type": "string", "description": "邮件正文"},
-            },
-            "required": ["to", "subject", "body"],
-            "additionalProperties": False,
-        },
-    },
-}
-
-SEARCH_TOOL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "search_web",
-        "description": "联网搜索，返回网页标题、链接和内容摘要；适合查询最新信息",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "搜索关键词"},
-                "count": {
-                    "type": "integer",
-                    "description": "返回结果数量",
-                    "default": 5,
-                    "minimum": 1,
-                    "maximum": 10,
-                },
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-}
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-def send_email(to: str, subject: str, body: str) -> str:
-    """通过 Resend API 发送邮件，并将所有异常转换为文本。"""
+class WeatherArgs(BaseModel):
+    """天气查询工具入参。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    city: NonEmptyStr = Field(..., description="城市名称")
+
+
+class SendEmailArgs(BaseModel):
+    """发送邮件工具入参。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    to: NonEmptyStr = Field(..., description="收件人邮箱")
+    subject: NonEmptyStr = Field(..., description="邮件主题")
+    body: NonEmptyStr = Field(..., description="邮件正文")
+
+
+class SearchWebArgs(BaseModel):
+    """联网搜索工具入参。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    query: NonEmptyStr = Field(..., description="搜索关键词")
+    count: int = Field(default=5, ge=1, le=10, description="返回结果数量")
+
+
+def _format_exception_detail(exc: Exception) -> str:
+    detail = str(exc).strip().replace("\n", " ")[:200]
+    return detail or "无详细信息"
+
+
+async def send_email(
+    to: str,
+    subject: str,
+    body: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """通过 Resend API 异步发送邮件，并将所有异常转换为可读文本。"""
     api_key = os.getenv("RESEND_API_KEY")
     if not api_key:
         return "发送失败：未配置 RESEND_API_KEY"
     if not all(isinstance(value, str) and value.strip() for value in (to, subject, body)):
         return "发送失败：收件人、主题和正文不能为空"
 
-    try:
-        response = requests.post(
+    async def _post(http_client: httpx.AsyncClient) -> str:
+        response = await http_client.post(
             RESEND_API_URL,
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -124,20 +109,28 @@ def send_email(to: str, subject: str, body: str) -> str:
             if not message_id:
                 return "发送失败：响应中缺少邮件 id"
             return f"邮件已发送，id={message_id}"
-        response_text = response.text[:200]
-        return f"发送失败：HTTP {response.status_code} {response_text}"
+        return f"发送失败：HTTP {response.status_code} {response.text[:200]}"
+
+    try:
+        if client is not None:
+            return await _post(client)
+        async with httpx.AsyncClient(timeout=EMAIL_TIMEOUT_SECONDS) as local_client:
+            return await _post(local_client)
     except Exception as exc:
-        detail = str(exc).strip().replace("\n", " ")[:200]
-        return f"发送失败：{type(exc).__name__} {detail or '无详细信息'}"
+        return f"发送失败：{type(exc).__name__} {_format_exception_detail(exc)}"
 
 
-def get_weather(city: str) -> str:
-    """通过 Open-Meteo 查询指定城市的当前天气。"""
+async def get_weather(
+    city: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """通过 Open-Meteo 异步查询指定城市的当前天气。"""
     if not isinstance(city, str) or not city.strip():
         return "查询失败：城市不能为空"
 
-    try:
-        geocoding_response = requests.get(
+    async def _fetch(http_client: httpx.AsyncClient) -> str:
+        geocoding_response = await http_client.get(
             GEOCODING_API_URL,
             params={
                 "name": city,
@@ -157,14 +150,12 @@ def get_weather(city: str) -> str:
         latitude = location["latitude"]
         longitude = location["longitude"]
 
-        weather_response = requests.get(
+        weather_response = await http_client.get(
             WEATHER_API_URL,
             params={
                 "latitude": latitude,
                 "longitude": longitude,
-                "current": (
-                    "temperature_2m,relative_humidity_2m,weather_code"
-                ),
+                "current": "temperature_2m,relative_humidity_2m,weather_code",
                 "timezone": "auto",
             },
             timeout=WEATHER_TIMEOUT_SECONDS,
@@ -178,13 +169,23 @@ def get_weather(city: str) -> str:
             weather_code, f"未知天气({weather_code})"
         )
         return f"{location_name}：{description}，{temperature:.1f}℃，湿度 {humidity}%"
+
+    try:
+        if client is not None:
+            return await _fetch(client)
+        async with httpx.AsyncClient(timeout=WEATHER_TIMEOUT_SECONDS) as local_client:
+            return await _fetch(local_client)
     except Exception as exc:
-        detail = str(exc).strip().replace("\n", " ")[:200]
-        return f"查询失败：{type(exc).__name__} {detail or '无详细信息'}"
+        return f"查询失败：{type(exc).__name__} {_format_exception_detail(exc)}"
 
 
-def search_web(query: str, count: int = 5) -> str:
-    """通过 Tavily Search API 搜索网页并返回格式化结果。"""
+async def search_web(
+    query: str,
+    count: int = 5,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """通过 Tavily Search API 异步搜索网页并返回格式化结果。"""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
         return "搜索失败：未配置 TAVILY_API_KEY"
@@ -193,8 +194,8 @@ def search_web(query: str, count: int = 5) -> str:
     if type(count) is not int or not 1 <= count <= 10:
         return "搜索失败：count 必须是 1-10 的整数"
 
-    try:
-        response = requests.post(
+    async def _post(http_client: httpx.AsyncClient) -> str:
+        response = await http_client.post(
             TAVILY_API_URL,
             headers={
                 "Authorization": f"Bearer {api_key}",
@@ -222,6 +223,67 @@ def search_web(query: str, count: int = 5) -> str:
             summary = str(result.get("content") or "")[:200]
             formatted_results.append(f"{index}. {title}\n{url}\n{summary}")
         return "\n\n".join(formatted_results)
+
+    try:
+        if client is not None:
+            return await _post(client)
+        async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS) as local_client:
+            return await _post(local_client)
     except Exception as exc:
-        detail = str(exc).strip().replace("\n", " ")[:200]
-        return f"搜索失败：{type(exc).__name__} {detail or '无详细信息'}"
+        return f"搜索失败：{type(exc).__name__} {_format_exception_detail(exc)}"
+
+
+def build_default_registry(http_client: httpx.AsyncClient | None = None) -> ToolRegistry:
+    """构建默认工具注册表，统一声明 Schema 与人工确认边界。"""
+    weather_fn = partial(get_weather, client=http_client) if http_client else get_weather
+    email_fn = partial(send_email, client=http_client) if http_client else send_email
+    search_fn = partial(search_web, client=http_client) if http_client else search_web
+
+    return ToolRegistry(
+        [
+            ToolSpec(
+                name="get_weather",
+                description="查询指定城市的当前天气",
+                args_model=WeatherArgs,
+                func=weather_fn,
+                requires_approval=False,
+            ),
+            ToolSpec(
+                name="send_email",
+                description="发送一封邮件（需要用户明确给出收件人、主题、正文）",
+                args_model=SendEmailArgs,
+                func=email_fn,
+                requires_approval=True,
+            ),
+            ToolSpec(
+                name="search_web",
+                description="联网搜索，返回网页标题、链接和内容摘要；适合查询最新信息",
+                args_model=SearchWebArgs,
+                func=search_fn,
+                requires_approval=False,
+            ),
+        ]
+    )
+
+
+WEATHER_TOOL_SCHEMA = ToolSpec(
+    name="get_weather",
+    description="查询指定城市的当前天气",
+    args_model=WeatherArgs,
+    func=get_weather,
+).to_openai_schema()
+
+SEND_EMAIL_TOOL_SCHEMA = ToolSpec(
+    name="send_email",
+    description="发送一封邮件（需要用户明确给出收件人、主题、正文）",
+    args_model=SendEmailArgs,
+    func=send_email,
+    requires_approval=True,
+).to_openai_schema()
+
+SEARCH_TOOL_SCHEMA = ToolSpec(
+    name="search_web",
+    description="联网搜索，返回网页标题、链接和内容摘要；适合查询最新信息",
+    args_model=SearchWebArgs,
+    func=search_web,
+).to_openai_schema()

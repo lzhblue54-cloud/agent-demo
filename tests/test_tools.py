@@ -1,153 +1,178 @@
-"""外部工具的无网络单元测试。"""
+"""基于 httpx.MockTransport 的异步工具无网络单元测试。"""
 
+import json
 import os
-import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-import requests
+import httpx
+import pytest
 
 from app import tools
 
 
-class SendEmailTests(unittest.TestCase):
-    def test_requires_api_key(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            result = tools.send_email("a@example.com", "主题", "正文")
-
-        self.assertEqual(result, "发送失败：未配置 RESEND_API_KEY")
-
-    def test_sends_text_body_and_returns_id(self) -> None:
-        response = Mock(status_code=200)
-        response.json.return_value = {"id": "mail-id"}
-        with (
-            patch.dict(os.environ, {"RESEND_API_KEY": "test-key"}),
-            patch("app.tools.requests.post", return_value=response) as post,
-        ):
-            result = tools.send_email("a@example.com", "主题", "正文")
-
-        self.assertEqual(result, "邮件已发送，id=mail-id")
-        self.assertEqual(post.call_args.kwargs["json"]["text"], "正文")
-        self.assertNotIn("body", post.call_args.kwargs["json"])
-        self.assertEqual(post.call_args.kwargs["timeout"], 20)
-
-    def test_success_response_without_id_is_not_reported_as_sent(self) -> None:
-        response = Mock(status_code=200)
-        response.json.return_value = {}
-        with (
-            patch.dict(os.environ, {"RESEND_API_KEY": "test-key"}),
-            patch("app.tools.requests.post", return_value=response),
-        ):
-            result = tools.send_email("a@example.com", "主题", "正文")
-
-        self.assertEqual(result, "发送失败：响应中缺少邮件 id")
-
-    def test_returns_http_error_text(self) -> None:
-        response = Mock(status_code=401, text="invalid key")
-        with (
-            patch.dict(os.environ, {"RESEND_API_KEY": "bad-key"}),
-            patch("app.tools.requests.post", return_value=response),
-        ):
-            result = tools.send_email("a@example.com", "主题", "正文")
-
-        self.assertEqual(result, "发送失败：HTTP 401 invalid key")
+@pytest.mark.asyncio
+async def test_send_email_requires_api_key() -> None:
+    with patch.dict(os.environ, {}, clear=True):
+        result = await tools.send_email("a@example.com", "主题", "正文")
+    assert result == "发送失败：未配置 RESEND_API_KEY"
 
 
-class WeatherTests(unittest.TestCase):
-    def test_queries_geocoding_then_current_weather(self) -> None:
-        geocoding = Mock()
-        geocoding.raise_for_status.return_value = None
-        geocoding.json.return_value = {
-            "results": [{"name": "北京", "latitude": 39.9, "longitude": 116.4}]
-        }
-        weather = Mock()
-        weather.raise_for_status.return_value = None
-        weather.json.return_value = {
-            "current": {
-                "temperature_2m": 18.26,
-                "relative_humidity_2m": 52,
-                "weather_code": 2,
-            }
-        }
+@pytest.mark.asyncio
+async def test_send_email_sends_text_body_and_returns_id() -> None:
+    captured: dict[str, object] = {}
 
-        with patch("app.tools.requests.get", side_effect=[geocoding, weather]) as get:
-            result = tools.get_weather("北京")
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        captured["json"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"id": "mail-id"})
 
-        self.assertEqual(result, "北京：多云，18.3℃，湿度 52%")
-        self.assertEqual(get.call_count, 2)
-        self.assertEqual(get.call_args_list[0].kwargs["timeout"], 15)
-        self.assertEqual(get.call_args_list[1].kwargs["timeout"], 15)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"RESEND_API_KEY": "test-key"}):
+            result = await tools.send_email("a@example.com", "主题", "正文", client=client)
 
-    def test_handles_missing_city_and_timeout(self) -> None:
-        no_city = Mock()
-        no_city.raise_for_status.return_value = None
-        no_city.json.return_value = {"results": []}
-        with patch("app.tools.requests.get", return_value=no_city):
-            missing_result = tools.get_weather("不存在的城市")
-        with patch("app.tools.requests.get", side_effect=requests.Timeout("超时")):
-            timeout_result = tools.get_weather("北京")
-
-        self.assertEqual(missing_result, "查询失败：找不到城市 不存在的城市")
-        self.assertIn("查询失败：Timeout", timeout_result)
+    assert result == "邮件已发送，id=mail-id"
+    assert captured["url"] == tools.RESEND_API_URL
+    assert captured["auth"] == "Bearer test-key"
+    payload = captured["json"]
+    assert isinstance(payload, dict)
+    assert payload["text"] == "正文"
+    assert "body" not in payload
 
 
-class SearchTests(unittest.TestCase):
-    def test_formats_relevant_results_and_truncates_summary(self) -> None:
-        response = Mock(status_code=200)
-        response.json.return_value = {
-            "results": [
-                {
-                    "title": "标题",
-                    "url": "https://example.com",
-                    "content": "摘" * 250,
-                    "score": 0.9,
+@pytest.mark.asyncio
+async def test_send_email_without_id_is_not_reported_as_sent() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"RESEND_API_KEY": "test-key"}):
+            result = await tools.send_email("a@example.com", "主题", "正文", client=client)
+
+    assert result == "发送失败：响应中缺少邮件 id"
+
+
+@pytest.mark.asyncio
+async def test_send_email_returns_http_error_text() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="invalid key")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"RESEND_API_KEY": "bad-key"}):
+            result = await tools.send_email("a@example.com", "主题", "正文", client=client)
+
+    assert result == "发送失败：HTTP 401 invalid key"
+
+
+@pytest.mark.asyncio
+async def test_weather_queries_geocoding_then_current_weather() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if "geocoding-api" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"results": [{"name": "北京", "latitude": 39.9, "longitude": 116.4}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "current": {
+                    "temperature_2m": 18.26,
+                    "relative_humidity_2m": 52,
+                    "weather_code": 2,
                 }
-            ]
-        }
-        with (
-            patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}),
-            patch("app.tools.requests.post", return_value=response) as post,
-        ):
-            result = tools.search_web("Python", count=3)
-
-        self.assertTrue(result.startswith("1. 标题\nhttps://example.com\n"))
-        self.assertEqual(len(result.splitlines()[2]), 200)
-        self.assertEqual(
-            post.call_args.kwargs["json"], {"query": "Python", "max_results": 3}
+            },
         )
-        self.assertEqual(post.call_args.kwargs["timeout"], 20)
 
-    def test_filters_irrelevant_results_and_validates_count(self) -> None:
-        response = Mock(status_code=200)
-        response.json.return_value = {
-            "results": [
-                {
-                    "title": "无关内容",
-                    "url": "https://example.com",
-                    "content": "无关",
-                    "score": 0.05,
-                }
-            ]
-        }
-        with (
-            patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}),
-            patch("app.tools.requests.post", return_value=response),
-        ):
-            no_result = tools.search_web("随机字符串")
-            invalid_count = tools.search_web("Python", count=11)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await tools.get_weather("北京", client=client)
 
-        self.assertEqual(no_result, "没有找到相关结果")
-        self.assertEqual(invalid_count, "搜索失败：count 必须是 1-10 的整数")
-
-    def test_returns_http_error_text(self) -> None:
-        response = Mock(status_code=401, text="invalid key")
-        with (
-            patch.dict(os.environ, {"TAVILY_API_KEY": "bad-key"}),
-            patch("app.tools.requests.post", return_value=response),
-        ):
-            result = tools.search_web("Python")
-
-        self.assertEqual(result, "搜索失败：HTTP 401 invalid key")
+    assert result == "北京：多云，18.3℃，湿度 52%"
+    assert len(calls) == 2
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.asyncio
+async def test_weather_handles_missing_city_and_timeout() -> None:
+    def missing_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": []})
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("超时", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(missing_handler)) as client:
+        missing_result = await tools.get_weather("不存在的城市", client=client)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+        timeout_result = await tools.get_weather("北京", client=client)
+
+    assert missing_result == "查询失败：找不到城市 不存在的城市"
+    assert "查询失败：ReadTimeout" in timeout_result
+
+
+@pytest.mark.asyncio
+async def test_search_formats_relevant_results_and_truncates_summary() -> None:
+    captured_payload: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_payload.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "标题",
+                        "url": "https://example.com",
+                        "content": "摘" * 250,
+                        "score": 0.9,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            result = await tools.search_web("Python", count=3, client=client)
+
+    assert result.startswith("1. 标题\nhttps://example.com\n")
+    assert len(result.splitlines()[2]) == 200
+    assert captured_payload == {"query": "Python", "max_results": 3}
+
+
+@pytest.mark.asyncio
+async def test_search_filters_irrelevant_results_and_validates_count() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "无关内容",
+                        "url": "https://example.com",
+                        "content": "无关",
+                        "score": 0.05,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            no_result = await tools.search_web("随机字符串", client=client)
+            invalid_count = await tools.search_web("Python", count=11, client=client)
+
+    assert no_result == "没有找到相关结果"
+    assert invalid_count == "搜索失败：count 必须是 1-10 的整数"
+
+
+@pytest.mark.asyncio
+async def test_search_returns_http_error_text() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="invalid key")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "bad-key"}):
+            result = await tools.search_web("Python", client=client)
+
+    assert result == "搜索失败：HTTP 401 invalid key"
