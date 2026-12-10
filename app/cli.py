@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -16,12 +17,14 @@ from .engine import AgentEngine, new_messages
 from .events import (
     ApprovalHandler,
     ApprovalRequired,
+    ContextCompacted,
     ErrorEvent,
     ReasoningDelta,
     TokenDelta,
     ToolCallEnd,
     TurnCompleted,
 )
+from .session import SessionStore
 from .tools import build_default_registry
 
 
@@ -74,19 +77,51 @@ async def cli_approval_handler(name: str, arguments: dict[str, object]) -> bool:
     return confirmation.strip().lower() == "y"
 
 
+def _format_compaction_notice(
+    before_tokens: int,
+    after_tokens: int,
+    dropped_groups: int,
+    used_summary: bool,
+) -> str:
+    saved_pct = (
+        (1 - after_tokens / before_tokens) * 100 if before_tokens > 0 else 0.0
+    )
+    mode = "滚动摘要" if used_summary else "安全裁剪"
+    return (
+        f"[context] 已压缩（{mode}）：{before_tokens} -> {after_tokens} tokens"
+        f"（节省 {saved_pct:.1f}%，压缩 {dropped_groups} 轮）"
+    )
+
+
 async def render_turn(
     engine: AgentEngine,
     messages: list[dict[str, object]],
     *,
     show_reasoning: bool = False,
     approval_handler: ApprovalHandler = cli_approval_handler,
+    on_compacted: Callable[[ContextCompacted], None] | None = None,
 ) -> int:
     """消费引擎事件流并实时渲染到终端，返回退出码（0 成功，1 失败）。"""
     on_open_line = False
     reasoning_header_printed = False
 
     async for event in engine.run_turn(messages, approval_handler=approval_handler):
-        if isinstance(event, ReasoningDelta):
+        if isinstance(event, ContextCompacted):
+            if on_open_line:
+                print()
+                on_open_line = False
+                reasoning_header_printed = False
+            print(
+                _format_compaction_notice(
+                    event.before_tokens,
+                    event.after_tokens,
+                    event.dropped_groups,
+                    event.used_summary,
+                )
+            )
+            if on_compacted is not None:
+                on_compacted(event)
+        elif isinstance(event, ReasoningDelta):
             if show_reasoning:
                 if not reasoning_header_printed:
                     print("[思考] ", end="", flush=True)
@@ -131,14 +166,24 @@ async def _run_repl(
     *,
     show_reasoning: bool = False,
     session: PromptSession[str] | None = None,
+    store: SessionStore | None = None,
+    resume_id: str | None = None,
+    initial_messages: list[dict[str, object]] | None = None,
 ) -> int:
-    """运行共享上下文的交互式多轮对话。"""
-    messages = new_messages()
+    """运行共享上下文的交互式多轮对话，支持持久化、恢复与手动压缩。"""
+    messages = (
+        list(initial_messages) if initial_messages is not None else new_messages()
+    )
+    active_store = store or SessionStore()
+    active_session_id = resume_id
+
     active_session = session
     if active_session is None and _is_interactive_tty():
         active_session = PromptSession(history=InMemoryHistory())
 
-    print("输入问题，/exit 退出，/reset 清空上下文")
+    if resume_id is not None:
+        print(f"已恢复会话 {resume_id}（当前共 {len(messages)} 条消息）")
+    print("输入问题，/exit 退出，/reset 清空，/compact 压缩上下文，/sessions 查看历史")
 
     while True:
         try:
@@ -152,27 +197,92 @@ async def _run_repl(
             return 0
         if command == "/reset":
             messages = new_messages()
+            active_session_id = None
             print("上下文已清空")
+            continue
+        if command == "/sessions":
+            sessions = active_store.list_sessions(limit=10)
+            if not sessions:
+                print("暂无历史会话")
+            else:
+                for item in sessions:
+                    print(
+                        f"- {item.session_id} | {item.message_count} 条消息 | "
+                        f"{item.updated_at} | {item.preview}"
+                    )
+            continue
+        if command == "/compact":
+            result = await engine.compact(messages, force=True)
+            if not result.compacted:
+                print("当前对话较短，暂无可压缩的历史轮次")
+            else:
+                print(
+                    _format_compaction_notice(
+                        result.before_tokens,
+                        result.after_tokens,
+                        result.dropped_groups,
+                        result.used_summary,
+                    )
+                )
+                if active_session_id is not None:
+                    active_store.append_snapshot(active_session_id, messages)
             continue
         if not user_input.strip():
             continue
 
-        messages.append({"role": "user", "content": user_input})
-        status = await render_turn(engine, messages, show_reasoning=show_reasoning)
+        if active_session_id is None:
+            active_session_id = active_store.create_session(initial_messages=messages)
+
+        user_message: dict[str, object] = {"role": "user", "content": user_input}
+        messages.append(user_message)
+        active_store.append_message(active_session_id, user_message)
+        turn_start_idx = len(messages)
+        compacted_in_turn = False
+
+        def _mark_compacted(_event: ContextCompacted) -> None:
+            nonlocal compacted_in_turn
+            compacted_in_turn = True
+
+        status = await render_turn(
+            engine,
+            messages,
+            show_reasoning=show_reasoning,
+            on_compacted=_mark_compacted,
+        )
+        if compacted_in_turn:
+            active_store.append_snapshot(active_session_id, messages)
+        else:
+            for msg in messages[turn_start_idx:]:
+                active_store.append_message(active_session_id, msg)
+
         if status != 0:
             return status
 
 
-def _parse_args(argv: list[str]) -> tuple[bool, list[str]]:
-    """解析可选标志与位置参数，保持与单轮文本参数完全兼容。"""
+def _parse_args(argv: list[str]) -> tuple[bool, str | None, list[str]]:
+    """解析可选标志与位置参数，支持 --show-reasoning 与 --resume <id|last>。"""
     show_reasoning = False
+    resume_ref: str | None = None
     prompt_parts: list[str] = []
-    for arg in argv:
-        if arg == "--show-reasoning" and not prompt_parts:
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if not prompt_parts and arg == "--show-reasoning":
             show_reasoning = True
+        elif not prompt_parts and arg == "--resume":
+            if idx + 1 >= len(argv) or not argv[idx + 1].strip():
+                raise ValueError("--resume 需要指定会话 ID 或 last")
+            idx += 1
+            resume_ref = argv[idx].strip()
+        elif not prompt_parts and arg.startswith("--resume="):
+            value = arg.split("=", 1)[1].strip()
+            if not value:
+                raise ValueError("--resume 需要指定会话 ID 或 last")
+            resume_ref = value
         else:
             prompt_parts.append(arg)
-    return show_reasoning, prompt_parts
+        idx += 1
+    return show_reasoning, resume_ref, prompt_parts
 
 
 async def _main_async(argv: list[str] | None = None) -> int:
@@ -190,9 +300,24 @@ async def _main_async(argv: list[str] | None = None) -> int:
         print(f"缺少必需的环境变量：{', '.join(missing)}")
         return 2
 
-    show_reasoning, prompt_parts = _parse_args(
-        sys.argv[1:] if argv is None else argv
-    )
+    try:
+        show_reasoning, resume_ref, prompt_parts = _parse_args(
+            sys.argv[1:] if argv is None else argv
+        )
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+
+    store = SessionStore()
+    resume_id: str | None = None
+    initial_messages: list[dict[str, object]] | None = None
+    if resume_ref is not None:
+        try:
+            resume_id = store.resolve_session_id(resume_ref)
+            initial_messages = store.load_messages(resume_id)
+        except (FileNotFoundError, ValueError) as exc:
+            print(str(exc))
+            return 2
 
     client = AsyncOpenAI(
         api_key=required["LLM_API_KEY"],
@@ -207,9 +332,19 @@ async def _main_async(argv: list[str] | None = None) -> int:
                 registry=registry,
             )
             if not prompt_parts:
-                return await _run_repl(engine, show_reasoning=show_reasoning)
+                return await _run_repl(
+                    engine,
+                    show_reasoning=show_reasoning,
+                    store=store,
+                    resume_id=resume_id,
+                    initial_messages=initial_messages,
+                )
 
-            messages = new_messages()
+            messages = (
+                list(initial_messages)
+                if initial_messages is not None
+                else new_messages()
+            )
             messages.append({"role": "user", "content": " ".join(prompt_parts)})
             return await render_turn(
                 engine, messages, show_reasoning=show_reasoning
