@@ -1,0 +1,387 @@
+"""AgentEngine 异步流式分片拼接、多工具并发调度与 Reasoning 清洗测试。"""
+
+import asyncio
+import time
+from types import SimpleNamespace
+
+import httpx2
+import pytest
+from openai import APIConnectionError, AuthenticationError, RateLimitError
+
+from app.engine import MAX_TOOL_ROUNDS, AgentEngine, new_messages
+from app.events import (
+    ApprovalRequired,
+    ErrorEvent,
+    ReasoningDelta,
+    TokenDelta,
+    ToolCallEnd,
+    ToolCallStart,
+    TurnCompleted,
+)
+from app.registry import ToolRegistry, ToolSpec
+from app.tools import SendEmailArgs, WeatherArgs
+
+
+class _AsyncChunkStream:
+    """将预置 chunk 列表包装为 AsyncIterator，模拟 OpenAI stream=True 响应。"""
+
+    def __init__(self, chunks: list[object]) -> None:
+        self._items = iter(chunks)
+
+    def __aiter__(self) -> "_AsyncChunkStream":
+        return self
+
+    async def __anext__(self) -> object:
+        try:
+            return next(self._items)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+
+def _chunk(
+    *,
+    content: str | None = None,
+    reasoning_content: str | None = None,
+    tool_calls: list[object] | None = None,
+) -> object:
+    delta = SimpleNamespace(
+        content=content,
+        reasoning_content=reasoning_content,
+        tool_calls=tool_calls,
+    )
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+
+
+def _tc_delta(
+    index: int,
+    *,
+    call_id: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+) -> object:
+    return SimpleNamespace(
+        index=index,
+        id=call_id,
+        function=SimpleNamespace(name=name, arguments=arguments),
+    )
+
+
+def _fake_client(streams: list[object]) -> SimpleNamespace:
+    iterator = iter(streams)
+
+    async def create(**_kwargs: object) -> object:
+        item = next(iterator)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+
+
+@pytest.mark.asyncio
+async def test_streams_tokens_records_ttft_and_appends_assistant_message() -> None:
+    client = _fake_client(
+        [
+            _AsyncChunkStream(
+                [
+                    _chunk(content="你好，"),
+                    _chunk(content="世界！"),
+                ]
+            )
+        ]
+    )
+    engine = AgentEngine(client, "test-model", ToolRegistry())
+    messages = new_messages()
+    messages.append({"role": "user", "content": "打个招呼"})
+
+    events = [event async for event in engine.run_turn(messages)]
+
+    tokens = [e.text for e in events if isinstance(e, TokenDelta)]
+    completed = [e for e in events if isinstance(e, TurnCompleted)]
+    assert tokens == ["你好，", "世界！"]
+    assert len(completed) == 1
+    assert completed[0].rounds == 1
+    assert completed[0].ttft_ms is not None
+    assert completed[0].content == "你好，世界！"
+    assert messages[-1] == {"role": "assistant", "content": "你好，世界！"}
+
+
+@pytest.mark.asyncio
+async def test_assembles_fragmented_interleaved_tool_calls_in_stream() -> None:
+    stream_round_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(0, call_id="call_bj", name="get_weather", arguments='{"ci'),
+                    _tc_delta(1, call_id="call_sh", name="get_weather", arguments='{"city":'),
+                ]
+            ),
+            _chunk(
+                tool_calls=[
+                    _tc_delta(0, arguments='ty": "北京"}'),
+                    _tc_delta(1, arguments=' "上海"}'),
+                ]
+            ),
+        ]
+    )
+    stream_round_2 = _AsyncChunkStream([_chunk(content="两地天气均已查到。")])
+    client = _fake_client([stream_round_1, stream_round_2])
+
+    async def fake_weather(city: str) -> str:
+        return f"{city}：晴"
+
+    registry = ToolRegistry(
+        [ToolSpec("get_weather", "天气", WeatherArgs, fake_weather)]
+    )
+    engine = AgentEngine(client, "test-model", registry)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "北京和上海天气"})
+
+    events = [event async for event in engine.run_turn(messages)]
+
+    starts = [e for e in events if isinstance(e, ToolCallStart)]
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    assert [(s.call_id, s.arguments) for s in starts] == [
+        ("call_bj", '{"city": "北京"}'),
+        ("call_sh", '{"city": "上海"}'),
+    ]
+    assert [e.result for e in ends] == ["北京：晴", "上海：晴"]
+    assert [m["role"] for m in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+    ]
+    assert messages[3]["tool_call_id"] == "call_bj"
+    assert messages[4]["tool_call_id"] == "call_sh"
+
+
+@pytest.mark.asyncio
+async def test_executes_multiple_tools_concurrently_and_preserves_order() -> None:
+    stream_round_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(0, call_id="c1", name="get_weather", arguments='{"city": "北京"}'),
+                    _tc_delta(1, call_id="c2", name="get_weather", arguments='{"city": "上海"}'),
+                    _tc_delta(2, call_id="c3", name="get_weather", arguments='{"city": "深圳"}'),
+                ]
+            )
+        ]
+    )
+    stream_round_2 = _AsyncChunkStream([_chunk(content="完成")])
+    client = _fake_client([stream_round_1, stream_round_2])
+
+    delays = {"北京": 0.18, "上海": 0.06, "深圳": 0.12}
+
+    async def slow_weather(city: str) -> str:
+        await asyncio.sleep(delays[city])
+        return f"{city}：晴"
+
+    registry = ToolRegistry(
+        [ToolSpec("get_weather", "天气", WeatherArgs, slow_weather)]
+    )
+    engine = AgentEngine(client, "test-model", registry)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "三城天气"})
+
+    t0 = time.perf_counter()
+    events = [event async for event in engine.run_turn(messages)]
+    elapsed = time.perf_counter() - t0
+
+    # 串行总耗时为 0.36s；并发应接近最长单次请求 0.18s，明显低于 0.30s。
+    assert elapsed < 0.30
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    assert [e.call_id for e in ends] == ["c1", "c2", "c3"]
+    assert [e.result for e in ends] == ["北京：晴", "上海：晴", "深圳：晴"]
+
+
+@pytest.mark.asyncio
+async def test_isolates_single_tool_failure_in_parallel_batch() -> None:
+    stream_round_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(0, call_id="c1", name="get_weather", arguments='{"city": "北京"}'),
+                    _tc_delta(1, call_id="c2", name="get_weather", arguments='{"city": "失败城"}'),
+                    _tc_delta(2, call_id="c3", name="get_weather", arguments='{"city": "广州"}'),
+                ]
+            )
+        ]
+    )
+    stream_round_2 = _AsyncChunkStream([_chunk(content="部分成功")])
+    client = _fake_client([stream_round_1, stream_round_2])
+
+    async def flaky_weather(city: str) -> str:
+        if city == "失败城":
+            raise TimeoutError("upstream timeout")
+        return f"{city}：晴"
+
+    registry = ToolRegistry(
+        [ToolSpec("get_weather", "天气", WeatherArgs, flaky_weather)]
+    )
+    engine = AgentEngine(client, "test-model", registry)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "查三城"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+
+    assert [e.ok for e in ends] == [True, False, True]
+    assert "工具执行失败（TimeoutError）" in ends[1].result
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["c1", "c2", "c3"]
+
+
+@pytest.mark.asyncio
+async def test_sanitizes_reasoning_content_and_split_think_tags_from_history() -> None:
+    client = _fake_client(
+        [
+            _AsyncChunkStream(
+                [
+                    _chunk(reasoning_content="内部思考1"),
+                    _chunk(content="<thi"),
+                    _chunk(content="nk>标签内思考</th"),
+                    _chunk(content="ink>最终答案"),
+                ]
+            )
+        ]
+    )
+    engine = AgentEngine(client, "reasoner-model", ToolRegistry())
+    messages = new_messages()
+    messages.append({"role": "user", "content": "回答问题"})
+
+    events = [event async for event in engine.run_turn(messages)]
+
+    reasoning_text = "".join(e.text for e in events if isinstance(e, ReasoningDelta))
+    visible_text = "".join(e.text for e in events if isinstance(e, TokenDelta))
+    assert reasoning_text == "内部思考1标签内思考"
+    assert visible_text == "最终答案"
+    assert messages[-1] == {"role": "assistant", "content": "最终答案"}
+    assert "reasoning_content" not in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_emits_approval_required_event_before_executing_sensitive_tool() -> None:
+    stream_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(
+                        0,
+                        call_id="mail_1",
+                        name="send_email",
+                        arguments='{"to": "a@b.com", "subject": "Hi", "body": "Test"}',
+                    )
+                ]
+            )
+        ]
+    )
+    stream_2 = _AsyncChunkStream([_chunk(content="已取消")])
+    client = _fake_client([stream_1, stream_2])
+
+    async def fake_send(**_kwargs: object) -> str:
+        raise AssertionError("denied tool should never run")
+
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                "send_email",
+                "发邮件",
+                SendEmailArgs,
+                fake_send,
+                requires_approval=True,
+            )
+        ]
+    )
+    engine = AgentEngine(client, "test-model", registry)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "发邮件"})
+
+    async def deny(_name: str, _args: dict[str, object]) -> bool:
+        return False
+
+    events = [
+        event async for event in engine.run_turn(messages, approval_handler=deny)
+    ]
+
+    assert any(isinstance(e, ApprovalRequired) and e.name == "send_email" for e in events)
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    assert ends[0].result == "用户取消发送，未发送任何邮件"
+
+
+@pytest.mark.asyncio
+async def test_stops_after_maximum_tool_rounds() -> None:
+    streams = [
+        _AsyncChunkStream(
+            [
+                _chunk(
+                    tool_calls=[
+                        _tc_delta(
+                            0,
+                            call_id=f"c{i}",
+                            name="get_weather",
+                            arguments='{"city": "北京"}',
+                        )
+                    ]
+                )
+            ]
+        )
+        for i in range(MAX_TOOL_ROUNDS)
+    ]
+    client = _fake_client(streams)
+
+    async def fake_weather(city: str) -> str:
+        return city
+
+    registry = ToolRegistry(
+        [ToolSpec("get_weather", "天气", WeatherArgs, fake_weather)]
+    )
+    engine = AgentEngine(client, "test-model", registry)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "循环"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    errors = [e for e in events if isinstance(e, ErrorEvent)]
+    assert len(errors) == 1
+    assert "超过最大工具调用轮数" in errors[0].message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_text"),
+    [
+        (
+            lambda req: AuthenticationError(
+                "bad key", response=httpx2.Response(401, request=req), body=None
+            ),
+            "认证失败，请检查 LLM_API_KEY",
+        ),
+        (
+            lambda req: APIConnectionError(message="conn err", request=req),
+            "无法连接模型服务，请检查网络或 LLM_BASE_URL",
+        ),
+        (
+            lambda req: RateLimitError(
+                "rate", response=httpx2.Response(429, request=req), body=None
+            ),
+            "请求过于频繁或额度不足",
+        ),
+    ],
+)
+async def test_maps_openai_errors_to_error_event(
+    exc_factory: object, expected_text: str
+) -> None:
+    req = httpx2.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    client = _fake_client([exc_factory(req)])
+    engine = AgentEngine(client, "test-model", ToolRegistry())
+    messages = new_messages()
+    messages.append({"role": "user", "content": "你好"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    assert len(events) == 1
+    assert isinstance(events[0], ErrorEvent)
+    assert events[0].message == expected_text
