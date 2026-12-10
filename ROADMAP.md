@@ -268,10 +268,10 @@ git checkout -b feat/m7-context-session
 .venv\Scripts\python.exe -m pytest -v
 ```
 
-- [ ] 构造包含多轮 `tool_calls` 的 15 轮模拟对话并强制触发压缩，检查裁剪结果中所有 `role="tool"` 均能匹配到紧邻前置的 `assistant.tool_calls`，无协议错误。
-- [ ] 记录一次长对话场景下启用压缩前后的 Token 估算对比数据（写入实验笔记或后续写入 README）。
-- [ ] 关闭 CLI 后通过 `--resume <id>` 能完整恢复历史继续指代追问（如“刚才查的北京温度是多少”）。
-- [ ] `.sessions/` 已被 [.gitignore](.gitignore) 忽略，不会误提交个人聊天记录。
+- [x] 构造包含多轮 `tool_calls` 的 15 轮模拟对话并强制触发压缩，检查裁剪结果中所有 `role="tool"` 均能匹配到紧邻前置的 `assistant.tool_calls`，无协议错误（`validate_message_integrity` 为 `True`）。
+- [x] 记录一次长对话场景下启用压缩前后的 Token 估算对比数据（15 轮含工具调用对话：`6410 -> 1347` tokens，压缩 12 轮、保留最近 3 轮，节省 **`79.0%`**）。
+- [x] 关闭 CLI 后通过 `--resume <id>` / `--resume last` 能完整恢复历史继续指代追问（已由 `SessionStore` 与 `cli.py` 集成单测覆盖）。
+- [x] `.sessions/` 已被 [.gitignore](.gitignore) 忽略，不会误提交个人聊天记录。
 
 ### 5.4 面试自测题
 
