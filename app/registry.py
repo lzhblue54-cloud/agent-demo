@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ValidationError
 
 from .events import ApprovalHandler
+from .policy import PolicyDecision, PolicyEngine, RiskTier
 
 ToolFunction = Callable[..., Awaitable[str] | str]
 
@@ -16,9 +17,11 @@ _FAILURE_PREFIXES = (
     "发送失败",
     "查询失败",
     "搜索失败",
+    "抓取失败",
     "工具执行失败",
     "工具执行被拒绝",
     "用户取消",
+    "[dry-run]",
 )
 
 
@@ -72,13 +75,21 @@ def _format_validation_error(exc: ValidationError) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
-    """单个工具的元信息、Pydantic 参数模型与执行函数。"""
+    """单个工具的元信息、Pydantic 参数模型、风险等级与执行函数。"""
 
     name: str
     description: str
     args_model: type[BaseModel]
     func: ToolFunction
     requires_approval: bool = False
+    risk_tier: RiskTier | None = None
+
+    @property
+    def effective_risk_tier(self) -> RiskTier:
+        """优先返回显式风险等级，未指定时按 requires_approval 兼容推导。"""
+        if self.risk_tier is not None:
+            return self.risk_tier
+        return RiskTier.SIDE_EFFECT if self.requires_approval else RiskTier.READ_ONLY
 
     def to_openai_schema(self) -> dict[str, object]:
         """自动导出兼容 OpenAI Function Calling 的工具 JSON Schema。"""
@@ -165,8 +176,9 @@ class ToolRegistry:
         approval_handler: ApprovalHandler | None = None,
         approval_lock: asyncio.Lock | None = None,
         on_approval_required: Callable[[dict[str, object]], None] | None = None,
+        policy_engine: PolicyEngine | None = None,
     ) -> tuple[str, str, bool]:
-        """完整执行一次工具调用：JSON 解析 -> Pydantic 校验 -> 人工确认 -> 异步调用。"""
+        """完整执行一次工具调用：JSON 解析 -> Pydantic 校验 -> 策略裁决 -> 异步调用。"""
         display_arguments, validated_args, error = self.validate(name, raw_arguments)
         if error is not None or validated_args is None:
             return display_arguments, error or "工具参数错误", False
@@ -174,7 +186,17 @@ class ToolRegistry:
         spec = self.get(name)
         assert spec is not None
 
-        if spec.requires_approval:
+        active_policy = policy_engine or PolicyEngine()
+        decision = active_policy.evaluate(spec.effective_risk_tier)
+
+        if decision is PolicyDecision.DRY_RUN_BLOCK:
+            return (
+                display_arguments,
+                active_policy.format_dry_run_message(name, validated_args),
+                False,
+            )
+
+        if decision is PolicyDecision.REQUIRE_APPROVAL:
             if approval_handler is None:
                 return display_arguments, "工具执行被拒绝：未配置人工确认处理器", False
 

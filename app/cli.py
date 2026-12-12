@@ -24,6 +24,7 @@ from .events import (
     ToolCallEnd,
     TurnCompleted,
 )
+from .policy import PolicyEngine, PolicyMode
 from .session import SessionStore
 from .tools import build_default_registry
 from .trace import SessionStats, TraceStore
@@ -287,10 +288,20 @@ async def _run_repl(
             return status
 
 
-def _parse_args(argv: list[str]) -> tuple[bool, str | None, list[str]]:
-    """解析可选标志与位置参数，支持 --show-reasoning 与 --resume <id|last>。"""
+def _parse_policy_mode(raw: str) -> PolicyMode:
+    try:
+        return PolicyMode(raw.strip().lower())
+    except ValueError as exc:
+        raise ValueError(
+            f"不支持的策略模式 '{raw}'，可选值为 default / strict / dry-run"
+        ) from exc
+
+
+def _parse_args(argv: list[str]) -> tuple[bool, str | None, PolicyMode, list[str]]:
+    """解析可选标志与位置参数，支持 --show-reasoning、--resume 与 --policy。"""
     show_reasoning = False
     resume_ref: str | None = None
+    policy_mode = PolicyMode.DEFAULT
     prompt_parts: list[str] = []
     idx = 0
     while idx < len(argv):
@@ -307,10 +318,20 @@ def _parse_args(argv: list[str]) -> tuple[bool, str | None, list[str]]:
             if not value:
                 raise ValueError("--resume 需要指定会话 ID 或 last")
             resume_ref = value
+        elif not prompt_parts and arg == "--policy":
+            if idx + 1 >= len(argv) or not argv[idx + 1].strip():
+                raise ValueError("--policy 需要指定 default / strict / dry-run")
+            idx += 1
+            policy_mode = _parse_policy_mode(argv[idx])
+        elif not prompt_parts and arg.startswith("--policy="):
+            value = arg.split("=", 1)[1].strip()
+            if not value:
+                raise ValueError("--policy 需要指定 default / strict / dry-run")
+            policy_mode = _parse_policy_mode(value)
         else:
             prompt_parts.append(arg)
         idx += 1
-    return show_reasoning, resume_ref, prompt_parts
+    return show_reasoning, resume_ref, policy_mode, prompt_parts
 
 
 async def _main_async(argv: list[str] | None = None) -> int:
@@ -329,7 +350,7 @@ async def _main_async(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        show_reasoning, resume_ref, prompt_parts = _parse_args(
+        show_reasoning, resume_ref, policy_mode, prompt_parts = _parse_args(
             sys.argv[1:] if argv is None else argv
         )
     except ValueError as exc:
@@ -358,8 +379,11 @@ async def _main_async(argv: list[str] | None = None) -> int:
                 client=client,
                 model=required["MODEL"] or "",
                 registry=registry,
+                policy_engine=PolicyEngine(policy_mode),
             )
             if not prompt_parts:
+                if policy_mode is not PolicyMode.DEFAULT:
+                    print(f"[policy] 安全策略模式：{policy_mode.value}")
                 return await _run_repl(
                     engine,
                     show_reasoning=show_reasoning,
