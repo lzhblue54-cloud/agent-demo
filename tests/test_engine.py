@@ -21,7 +21,12 @@ from app.events import (
     TurnCompleted,
 )
 from app.registry import ToolRegistry, ToolSpec
+from app.retry import RetryPolicy
 from app.tools import SendEmailArgs, WeatherArgs
+
+
+async def _noop_sleep(_delay: float) -> None:
+    return None
 
 
 class _AsyncChunkStream:
@@ -379,7 +384,12 @@ async def test_maps_openai_errors_to_error_event(
 ) -> None:
     req = httpx2.Request("POST", "https://api.deepseek.com/v1/chat/completions")
     client = _fake_client([exc_factory(req)])
-    engine = AgentEngine(client, "test-model", ToolRegistry())
+    engine = AgentEngine(
+        client,
+        "test-model",
+        ToolRegistry(),
+        retry_policy=RetryPolicy(max_attempts=1),
+    )
     messages = new_messages()
     messages.append({"role": "user", "content": "你好"})
 
@@ -457,3 +467,118 @@ async def test_engine_truncates_oversized_tool_output() -> None:
     assert ends[0].result.endswith("|尾部结论")
     tool_msg = next(m for m in messages if m["role"] == "tool")
     assert tool_msg["content"] == ends[0].result
+
+
+@pytest.mark.asyncio
+async def test_engine_extracts_usage_from_trailing_empty_choices_chunk() -> None:
+    trailing_usage_chunk = SimpleNamespace(
+        choices=[],
+        usage=SimpleNamespace(prompt_tokens=120, completion_tokens=45),
+    )
+    client = _fake_client(
+        [_AsyncChunkStream([_chunk(content="回答完毕"), trailing_usage_chunk])]
+    )
+    engine = AgentEngine(client, "deepseek-chat", ToolRegistry())
+    messages = new_messages()
+    messages.append({"role": "user", "content": "测试 usage"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    completed = [e for e in events if isinstance(e, TurnCompleted)]
+    assert len(completed) == 1
+    trace = completed[0].trace
+    assert trace is not None
+    assert trace.prompt_tokens == 120
+    assert trace.completion_tokens == 45
+    assert trace.estimated_cost_usd > 0
+    assert trace.spans[0].detail == "in=120, out=45"
+
+
+@pytest.mark.asyncio
+async def test_engine_retries_llm_on_429_and_records_retry_in_trace() -> None:
+    req = httpx2.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+    rate_err = RateLimitError(
+        "429", response=httpx2.Response(429, request=req), body=None
+    )
+    client = _fake_client([rate_err, _AsyncChunkStream([_chunk(content="重试成功")])])
+    engine = AgentEngine(
+        client,
+        "deepseek-chat",
+        ToolRegistry(),
+        retry_policy=RetryPolicy(max_attempts=3),
+        retry_sleep=_noop_sleep,
+    )
+    messages = new_messages()
+    messages.append({"role": "user", "content": "重试测试"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    completed = [e for e in events if isinstance(e, TurnCompleted)]
+    assert len(completed) == 1
+    assert completed[0].content == "重试成功"
+    assert completed[0].trace is not None
+    assert completed[0].trace.spans[0].retries == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_breaks_doom_loop_with_canonical_json_fingerprint() -> None:
+    # 两轮使用不同键序/空白的相同参数，规范指纹必须识别为同一次重复调用并熔断。
+    stream_1 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(
+                        0,
+                        call_id="c1",
+                        name="search_web",
+                        arguments='{"query": "火星", "count": 5}',
+                    )
+                ]
+            )
+        ]
+    )
+    stream_2 = _AsyncChunkStream(
+        [
+            _chunk(
+                tool_calls=[
+                    _tc_delta(
+                        0,
+                        call_id="c2",
+                        name="search_web",
+                        arguments='{ "count": 5 , "query" : "火星" }',
+                    )
+                ]
+            )
+        ]
+    )
+    stream_3 = _AsyncChunkStream([_chunk(content="已停止重复尝试，无法找到相关结果。")])
+    client = _fake_client([stream_1, stream_2, stream_3])
+
+    exec_count = 0
+
+    async def fake_search(query: str, count: int = 5) -> str:
+        nonlocal exec_count
+        exec_count += 1
+        return f"没有找到相关结果({query}:{count})"
+
+    from app.tools import SearchWebArgs
+
+    registry = ToolRegistry(
+        [ToolSpec("search_web", "搜索", SearchWebArgs, fake_search)]
+    )
+    engine = AgentEngine(client, "deepseek-chat", registry, doom_loop_threshold=2)
+    messages = new_messages()
+    messages.append({"role": "user", "content": "搜火星"})
+
+    events = [event async for event in engine.run_turn(messages)]
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    completed = [e for e in events if isinstance(e, TurnCompleted)]
+
+    assert exec_count == 1
+    assert len(ends) == 2
+    assert ends[0].circuit_broken is False
+    assert ends[1].circuit_broken is True
+    assert "死循环熔断" in ends[1].result
+    assert len(completed) == 1
+    assert completed[0].rounds == 3
+    assert completed[0].trace is not None
+    assert completed[0].trace.circuit_breaks == 1
+    assert any(s.status == "circuit_broken" for s in completed[0].trace.spans)

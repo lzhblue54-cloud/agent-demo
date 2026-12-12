@@ -8,6 +8,11 @@ import httpx
 import pytest
 
 from app import tools
+from app.retry import RetryPolicy
+
+
+async def _noop_sleep(_delay: float) -> None:
+    return None
 
 
 @pytest.mark.asyncio
@@ -105,7 +110,9 @@ async def test_weather_handles_missing_city_and_timeout() -> None:
         missing_result = await tools.get_weather("不存在的城市", client=client)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
-        timeout_result = await tools.get_weather("北京", client=client)
+        timeout_result = await tools.get_weather(
+            "北京", client=client, retry_policy=RetryPolicy(max_attempts=1)
+        )
 
     assert missing_result == "查询失败：找不到城市 不存在的城市"
     assert "查询失败：ReadTimeout" in timeout_result
@@ -176,3 +183,87 @@ async def test_search_returns_http_error_text() -> None:
             result = await tools.search_web("Python", client=client)
 
     assert result == "搜索失败：HTTP 401 invalid key"
+
+
+@pytest.mark.asyncio
+async def test_weather_retries_on_transient_503_and_recovers() -> None:
+    geo_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal geo_calls
+        if "geocoding-api" in str(request.url):
+            geo_calls += 1
+            if geo_calls == 1:
+                return httpx.Response(503, text="busy")
+            return httpx.Response(
+                200,
+                json={"results": [{"name": "上海", "latitude": 31.2, "longitude": 121.4}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "current": {
+                    "temperature_2m": 21.0,
+                    "relative_humidity_2m": 60,
+                    "weather_code": 0,
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await tools.get_weather(
+            "上海", client=client, retry_sleep=_noop_sleep
+        )
+
+    assert geo_calls == 2
+    assert result == "上海：晴，21.0℃，湿度 60%"
+
+
+@pytest.mark.asyncio
+async def test_search_retries_on_429_and_recovers() -> None:
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, text="rate limited")
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "恢复成功",
+                        "url": "https://example.com",
+                        "content": "内容",
+                        "score": 0.9,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            result = await tools.search_web(
+                "Python", client=client, retry_sleep=_noop_sleep
+            )
+
+    assert attempts == 2
+    assert "1. 恢复成功" in result
+
+
+@pytest.mark.asyncio
+async def test_send_email_never_retries_on_timeout() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("timeout after post", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"RESEND_API_KEY": "test-key"}):
+            result = await tools.send_email("a@example.com", "主题", "正文", client=client)
+
+    assert calls == 1
+    assert "发送失败：ReadTimeout" in result
