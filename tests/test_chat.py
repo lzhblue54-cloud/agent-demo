@@ -92,8 +92,11 @@ def test_main_returns_exit_code_2_when_required_env_missing() -> None:
 def test_chat_module_preserves_backward_compatible_exports() -> None:
     assert chat.MAX_TOOL_ROUNDS == 10
     assert callable(chat.main)
-    assert chat._new_messages()[0]["role"] == "system"
+    system_msg = chat._new_messages()[0]
+    assert system_msg["role"] == "system"
+    assert "当前本地日期：" in str(system_msg["content"])
     assert "命令行助手" in chat.SYSTEM_PROMPT
+    assert "上下文记忆" in chat.SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio
