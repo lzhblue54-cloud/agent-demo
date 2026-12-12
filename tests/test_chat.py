@@ -10,6 +10,7 @@ import pytest
 
 from app import chat, cli
 from app.engine import AgentEngine, new_messages
+from app.policy import PolicyMode
 from app.registry import ToolRegistry
 from app.session import SessionStore
 
@@ -170,19 +171,28 @@ async def test_run_repl_exits_cleanly_on_keyboard_interrupt_and_eof(
     assert exit_code == 0
 
 
-def test_parse_args_supports_resume_and_show_reasoning() -> None:
-    show, resume, parts = cli._parse_args(["--show-reasoning", "--resume", "last"])
+def test_parse_args_supports_resume_policy_and_show_reasoning() -> None:
+    show, resume, policy, parts = cli._parse_args(
+        ["--show-reasoning", "--resume", "last", "--policy", "dry-run"]
+    )
     assert show is True
     assert resume == "last"
+    assert policy is PolicyMode.DRY_RUN
     assert parts == []
 
-    show2, resume2, parts2 = cli._parse_args(["--resume=s-1", "继续追问"])
+    show2, resume2, policy2, parts2 = cli._parse_args(
+        ["--resume=s-1", "--policy=strict", "继续追问"]
+    )
     assert show2 is False
     assert resume2 == "s-1"
+    assert policy2 is PolicyMode.STRICT
     assert parts2 == ["继续追问"]
 
     with pytest.raises(ValueError):
         cli._parse_args(["--resume"])
+
+    with pytest.raises(ValueError):
+        cli._parse_args(["--policy", "invalid-mode"])
 
 
 def test_main_returns_exit_code_2_when_resume_session_missing(tmp_path: Path) -> None:
