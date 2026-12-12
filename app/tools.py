@@ -1,6 +1,8 @@
 """异步工具实现、Pydantic v2 参数模型与默认注册表构建。"""
 
+import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated
 
@@ -8,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .registry import ToolRegistry, ToolSpec
+from .retry import RetryPolicy, request_with_retry
 
 RESEND_API_URL = "https://api.resend.com/emails"
 TAVILY_API_URL = "https://api.tavily.com/search"
@@ -90,6 +93,7 @@ async def send_email(
         return "发送失败：收件人、主题和正文不能为空"
 
     async def _post(http_client: httpx.AsyncClient) -> str:
+        # 发信属于不可逆外部副作用，严禁在超时或 5xx 时自动重试，避免重复投递邮件。
         response = await http_client.post(
             RESEND_API_URL,
             headers={
@@ -124,21 +128,27 @@ async def get_weather(
     city: str,
     *,
     client: httpx.AsyncClient | None = None,
+    retry_policy: RetryPolicy | None = None,
+    retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> str:
-    """通过 Open-Meteo 异步查询指定城市的当前天气。"""
+    """通过 Open-Meteo 异步查询指定城市的当前天气（只读接口支持瞬时退避重试）。"""
     if not isinstance(city, str) or not city.strip():
         return "查询失败：城市不能为空"
 
     async def _fetch(http_client: httpx.AsyncClient) -> str:
-        geocoding_response = await http_client.get(
-            GEOCODING_API_URL,
-            params={
-                "name": city,
-                "count": 1,
-                "language": "zh",
-                "format": "json",
-            },
-            timeout=WEATHER_TIMEOUT_SECONDS,
+        geocoding_response = await request_with_retry(
+            lambda: http_client.get(
+                GEOCODING_API_URL,
+                params={
+                    "name": city,
+                    "count": 1,
+                    "language": "zh",
+                    "format": "json",
+                },
+                timeout=WEATHER_TIMEOUT_SECONDS,
+            ),
+            policy=retry_policy,
+            sleep=retry_sleep,
         )
         geocoding_response.raise_for_status()
         results = geocoding_response.json().get("results", [])
@@ -150,15 +160,19 @@ async def get_weather(
         latitude = location["latitude"]
         longitude = location["longitude"]
 
-        weather_response = await http_client.get(
-            WEATHER_API_URL,
-            params={
-                "latitude": latitude,
-                "longitude": longitude,
-                "current": "temperature_2m,relative_humidity_2m,weather_code",
-                "timezone": "auto",
-            },
-            timeout=WEATHER_TIMEOUT_SECONDS,
+        weather_response = await request_with_retry(
+            lambda: http_client.get(
+                WEATHER_API_URL,
+                params={
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "current": "temperature_2m,relative_humidity_2m,weather_code",
+                    "timezone": "auto",
+                },
+                timeout=WEATHER_TIMEOUT_SECONDS,
+            ),
+            policy=retry_policy,
+            sleep=retry_sleep,
         )
         weather_response.raise_for_status()
         current = weather_response.json()["current"]
@@ -184,8 +198,10 @@ async def search_web(
     count: int = 5,
     *,
     client: httpx.AsyncClient | None = None,
+    retry_policy: RetryPolicy | None = None,
+    retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> str:
-    """通过 Tavily Search API 异步搜索网页并返回格式化结果。"""
+    """通过 Tavily Search API 异步搜索网页（只读接口支持瞬时退避重试）。"""
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
         return "搜索失败：未配置 TAVILY_API_KEY"
@@ -195,14 +211,18 @@ async def search_web(
         return "搜索失败：count 必须是 1-10 的整数"
 
     async def _post(http_client: httpx.AsyncClient) -> str:
-        response = await http_client.post(
-            TAVILY_API_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={"query": query, "max_results": count},
-            timeout=SEARCH_TIMEOUT_SECONDS,
+        response = await request_with_retry(
+            lambda: http_client.post(
+                TAVILY_API_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": query, "max_results": count},
+                timeout=SEARCH_TIMEOUT_SECONDS,
+            ),
+            policy=retry_policy,
+            sleep=retry_sleep,
         )
         if not 200 <= response.status_code < 300:
             return f"搜索失败：HTTP {response.status_code} {response.text[:200]}"

@@ -246,3 +246,56 @@ async def test_run_repl_sessions_and_compact_commands(tmp_path: Path) -> None:
     assert "[context] 已压缩（滚动摘要）" in output
     reloaded = store.load_messages(sid)
     assert any("已完成第一轮问答" in str(m.get("content", "")) for m in reloaded)
+
+
+@pytest.mark.asyncio
+async def test_run_repl_stats_and_trace_commands_and_trace_jsonl(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+
+    async def create(**_kwargs: object) -> _SimpleStream:
+        return _SimpleStream(
+            [
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content="晴天",
+                                reasoning_content=None,
+                                tool_calls=None,
+                            )
+                        )
+                    ],
+                    usage=None,
+                ),
+                SimpleNamespace(
+                    choices=[],
+                    usage=SimpleNamespace(prompt_tokens=80, completion_tokens=20),
+                ),
+            ]
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    engine = AgentEngine(client, "deepseek-chat", ToolRegistry())
+    fake_session = SimpleNamespace(
+        prompt_async=AsyncMock(side_effect=["天气如何", "/trace", "/stats", "/exit"])
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        exit_code = await cli._run_repl(
+            engine,
+            session=fake_session,  # type: ignore[arg-type]
+            store=store,
+        )
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert "Turn #1" in output
+    assert "[llm ] round-1" in output
+    assert "Tokens: 100 (prompt=80, completion=20)" in output
+    trace_files = list(tmp_path.glob("*.trace.jsonl"))
+    assert len(trace_files) == 1
+    assert '"prompt_tokens": 80' in trace_files[0].read_text(encoding="utf-8")

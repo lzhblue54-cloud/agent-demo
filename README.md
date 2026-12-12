@@ -3,11 +3,11 @@
 [![CI](https://github.com/lzhblue54-cloud/agent-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/lzhblue54-cloud/agent-demo/actions/workflows/ci.yml)
 
 一个从零实现的异步命令行 AI Agent Runtime：支持流式多轮对话、单轮多工具并发调度、
-长对话上下文压缩与 JSONL 断点续聊，能自主调用工具查询真实天气、联网搜索最新信息，
-并在代码层人工确认后真实发送邮件。
+长对话上下文压缩、JSONL 断点续聊、Turn/Span 全链路观测与退避/熔断韧性治理，
+能自主调用工具查询真实天气、联网搜索最新信息，并在代码层人工确认后真实发送邮件。
 
 项目不使用 LangChain / LangGraph 等重型 Agent 框架，事件驱动引擎、流式 `tool_calls`
-分片拼接、并发调度、上下文窗口治理与 Pydantic v2 参数校验均由纯 Python 手写完成，
+分片拼接、并发调度、上下文窗口治理、结构化 Trace 与 Pydantic v2 参数校验均由纯 Python 手写完成，
 便于直接观察、评测和演进 Agent 的完整决策与执行链路。
 
 ## 功能特性
@@ -16,6 +16,8 @@
 - **流式首字输出 + 多工具并发**：基于 `AsyncOpenAI(stream=True)` 按 `index` 拼装增量 `tool_calls`，通过 `asyncio.gather` + `httpx.AsyncClient` 并发执行同轮工具并按原序回填
 - **上下文工程（Context Engineering）**：原子交互单元分组（绝不切出孤立 `tool_call_id`）、超长工具输出 70%/30% 头尾截断、Token 预算触发滚动摘要压缩（摘要失败自动安全降级）
 - **Append-only JSONL 断点续聊**：实时追加 `.sessions/<id>.jsonl`，支持快照重放与损坏末尾行容错，提供 `--resume <id|last>`、`/sessions`、`/compact`
+- **结构化 Trace 可观测性**：基于 `stream_options={"include_usage": True}` 提取流式收尾 chunk `usage`，追踪每轮 TTFT、耗时瀑布、Token、估算费用并写入 `.sessions/<id>.trace.jsonl`，CLI 提供 `/trace` 与 `/stats`
+- **执行韧性治理（Retry + Doom-loop 熔断）**：对 429/5xx/建连超时执行 Full Jitter 指数退避重试（`401` 与 `send_email` 副作用写操作严禁自动重试）；对规范化 JSON 指纹 `(tool, sorted_args)` 重复调用主动触发死循环熔断
 - **Pydantic v2 声明式校验**：工具入参只需定义一次 `BaseModel`，自动导出严格 JSON Schema 并翻译校验错误供模型自愈
 - **推理模型兼容**：自动剥离 `reasoning_content` 与跨 chunk `<think>...</think>` 思考链，不污染多轮历史（支持 `--show-reasoning` 按需展示）
 - **代码层人工确认**：敏感工具由 `ToolRegistry` 强制拦截并触发 `ApprovalHandler`（默认 Fail-Closed），不受提示词影响
@@ -26,48 +28,49 @@
 | 层 | 选型 | 说明 |
 | --- | --- | --- |
 | 语言 | Python 3.12+ | 基于 `pyproject.toml`（PEP 621）管理依赖与入口（开发验证为 3.14） |
-| 模型接口 | `AsyncOpenAI` | `stream=True` 异步流式对话，兼容 DeepSeek 等服务 |
+| 模型接口 | `AsyncOpenAI` | `stream=True` + `include_usage` 异步流式对话，兼容 DeepSeek 等服务 |
 | 校验层 | `pydantic` v2 | 自动生成 Tool JSON Schema 与 `strict=True` 参数校验 |
 | 异步 HTTP | `httpx.AsyncClient` | 原生非阻塞并发调用 Open-Meteo、Tavily、Resend |
-| 交互与存储 | `prompt_toolkit` + JSONL | 跨平台中文行编辑与 Append-only 会话持久化 |
+| 可观测与韧性 | `trace.py` + `retry.py` | Turn/Span 遥测、Full Jitter 指数退避与 Doom-loop 熔断 |
+| 交互与存储 | `prompt_toolkit` + JSONL | 跨平台中文行编辑与 Append-only 会话/Trace 持久化 |
 | 配置 | `python-dotenv` | 从 `.env` 读取密钥 |
 | 质量与测试 | `ruff` + `pytest` | 静态检查、`pytest-asyncio` 无网络 Mock 单测与 GitHub Actions CI |
-| Agent 框架 | **无** | 手写事件流引擎 + 上下文治理 + function calling |
+| Agent 框架 | **无** | 手写事件流引擎 + 上下文治理 + 可观测与韧性策略 |
 
 ## 架构
 
 ```
 ┌──────────────────────────────────┐
-│   CLI Adapter (app/cli.py)        │  prompt_toolkit 输入、事件渲染、--resume /compact /sessions
+│   CLI Adapter (app/cli.py)        │  prompt_toolkit、渲染、--resume /compact /sessions /trace /stats
 └─────────────▲────────────────────┘
               │ AsyncIterator[AgentEvent] + ApprovalHandler
-┌─────────────┴──────────────────────────────────┐
-│     AgentEngine (app/engine.py, ≤ 10 轮)       │  0 处 print/input
-│  1. context.py 检查 Token 预算与滚动摘要压缩   │
-│  2. AsyncOpenAI(stream=True) 调模型并拼片      │
-│  3. assistant(tool_calls) 先入干净历史         │
-│  4. asyncio.gather 并发执行工具 + 输出头尾截断 │
-└─────────────┬──────────────────────────────────┘
+┌─────────────┴──────────────────────────────────────────┐
+│     AgentEngine (app/engine.py, ≤ 10 轮)               │  0 处 print/input
+│  1. context.py 检查 Token 预算与滚动摘要压缩           │
+│  2. retry.py 退避重试调 AsyncOpenAI(stream=True) 并拼片 │
+│  3. trace.py 记录 Turn/Span、TTFT、Token 与估算费用     │
+│  4. Doom-loop 规范指纹熔断 + asyncio.gather 并发工具   │
+└─────────────┬──────────────────────────────────────────┘
               │ validate + approval gate + invoke
 ┌─────────────▼──────────────────────────────┐
 │  ToolRegistry (app/registry.py) + tools.py │  Pydantic v2 Schema + httpx.AsyncClient
 ├────────────────────────────────────────────┤
-│ get_weather  ──► Open-Meteo（geocoding + forecast）
-│ search_web   ──► Tavily Search API
-│ send_email   ──► Resend API（requires_approval=True）
+│ get_weather  ──► Open-Meteo（只读支持瞬时重试）
+│ search_web   ──► Tavily Search（只读支持瞬时重试）
+│ send_email   ──► Resend（requires_approval=True，严禁自动重试）
 └────────────────────────────────────────────┘
 ```
 
-`SYSTEM_PROMPT` 是横切的约束层：规定"只陈述工具返回的事实、缺参数先追问、
-搜索必须给链接、搜索结果不可信"。它改变模型的行为方式，但不改变能力边界。
+`SYSTEM_PROMPT` 是横切的约束层：规定“依据工具事实与上下文记忆作答、缺参数先追问、
+搜索必须给链接、搜索结果不可信”。它改变模型的行为方式，但不改变能力边界。
 
 ## 工具与外部 API
 
-| 工具 | 后端 | 认证方式 | 确认策略 | 限制 |
+| 工具 | 后端 | 认证方式 | 重试与确认策略 | 限制 |
 | --- | --- | --- | --- | --- |
-| `get_weather` | Open-Meteo | 无需 Key | 自动执行 | 仅当前天气，无历史预报 |
-| `search_web` | Tavily | `Authorization: Bearer <TAVILY_API_KEY>` | 自动执行 | 结果含摘要，不返回整页正文 |
-| `send_email` | Resend | `Authorization: Bearer <RESEND_API_KEY>` | **强制人工确认** | 测试发件人 `onboarding@resend.dev` 只能发往注册邮箱 |
+| `get_weather` | Open-Meteo | 无需 Key | 自动执行；429/5xx/超时退避重试 | 仅当前天气，无历史预报 |
+| `search_web` | Tavily | `Authorization: Bearer <TAVILY_API_KEY>` | 自动执行；429/5xx/超时退避重试 | 结果含摘要，不返回整页正文 |
+| `send_email` | Resend | `Authorization: Bearer <RESEND_API_KEY>` | **强制人工确认；严禁自动重试** | 测试发件人 `onboarding@resend.dev` 只能发往注册邮箱 |
 
 ### 工具参数
 
@@ -148,26 +151,29 @@ python -m app --show-reasoning
 
 | 输入 / 参数 | 行为 |
 | --- | --- |
-| 任意文本 | 作为用户消息发送，保留上下文并实时追加至 `.sessions/<id>.jsonl` |
+| 任意文本 | 作为用户消息发送，保留上下文并追加至 `.sessions/<id>.jsonl` 与 `.trace.jsonl` |
+| `/trace` | 展示最近一轮的 Turn/Span 耗时瀑布树、重试次数与熔断状态 |
+| `/stats` | 展示当前会话累计 Token、估算费用、平均 TTFT 与工具成功率 |
 | `/sessions` | 列出最近 10 条本地历史会话与首句预览 |
 | `/compact` | 手动触发滚动摘要压缩并输出 Token 节省统计 |
-| `/reset` | 清空当前上下文并脱离旧会话（下轮自动开启新会话） |
+| `/reset` | 清空当前上下文、重置统计并脱离旧会话 |
 | `/exit`、`/quit` | 退出，退出码 0 |
 | `Ctrl+C`、`Ctrl+Z` | 安静退出，不打印 traceback |
 
 ## 安全设计
 
 1. **Human-in-the-loop（Fail-Closed）**：`send_email` 在 `ToolRegistry` 中标记 `requires_approval=True`。未配置 `approval_handler` 时默认拒绝；配置后经 `asyncio.Lock` 串行化确认，先于任何网络请求执行。
-2. **密钥与会话不落盘到版本库**：所有 Key 只从环境变量读取；`.env` 与 `.sessions/` 均被 `.gitignore` 忽略。
-3. **提示注入防护与历史清洗**：搜索结果在 system prompt 中标记为外部不可信数据；推理模型 `<think>` / `reasoning_content` 仅作展示分流，不回填至对话历史。
-4. **最小权限**：Resend Key 使用 `Sending access` 权限，不具备读取或管理能力。
+2. **副作用操作不自动重试**：`send_email` 等写操作超时后直接向模型报告失败，由人工确认是否重发，避免重复投递。
+3. **密钥与会话不落盘到版本库**：所有 Key 只从环境变量读取；`.env` 与 `.sessions/` 均被 `.gitignore` 忽略。
+4. **提示注入防护与历史清洗**：搜索结果在 system prompt 中标记为外部不可信数据；推理模型 `<think>` / `reasoning_content` 仅作展示分流，不回填至对话历史。
+5. **最小权限**：Resend Key 使用 `Sending access` 权限，不具备读取或管理能力。
 
 ## 设计取舍
 
-- **不用框架**：聚焦把"流式分片 → 并发工具执行 → 上下文压缩 → 异常隔离回填"的核心链路完全掌控在手写代码中。
+- **不用框架**：聚焦把"流式分片 → 并发工具执行 → 上下文压缩 → Trace 与重试熔断"的核心链路完全掌控在手写代码中。
 - **原子交互单元分组而非简单切片**：按“整轮交互”捆绑 `assistant(tool_calls)` 与对应 `role="tool"`，从根本上避免滑动窗口切出孤立 `tool_call_id` 触发 HTTP 400。
+- **区分只读与写操作的退避重试**：仅对 429/5xx/超时下的只读调用做 Full Jitter 退避重试，避免网络“惊群”的同时保障发信等副作用操作幂等安全。
 - **Append-only JSONL 而非整文件覆盖 JSON**：每次对话只向末尾追加一行，崩溃或 `Ctrl+C` 时不破坏历史；配合压缩快照行实现秒级恢复。
-- **事件流驱动 + 原生 `httpx.AsyncClient`**：引擎只产出 `AgentEvent`，前端可无缝替换；单事件循环复用连接池并发调度多工具。
 
 ## 项目结构
 
@@ -180,20 +186,24 @@ agent-demo/
 │   ├── __init__.py          # 包初始化
 │   ├── __main__.py          # python -m app 入口
 │   ├── chat.py              # 向后兼容入口（python -m app.chat）
-│   ├── cli.py               # prompt_toolkit 输入、事件渲染、--resume /compact /sessions
+│   ├── cli.py               # prompt_toolkit 输入、事件渲染、--resume /compact /sessions /trace /stats
 │   ├── context.py           # Token 估算、头尾截断、原子分组与滚动摘要压缩
 │   ├── session.py           # Append-only JSONL 会话持久化与断点恢复
+│   ├── trace.py             # Turn/Span 结构化追踪、费用估算、SessionStats 与 TraceStore
+│   ├── retry.py             # 指数退避 + Full Jitter 重试策略
 │   ├── events.py            # 强类型事件流定义
-│   ├── engine.py            # 事件驱动异步 Agent 引擎（流式拼片 + 并发调度 + 上下文治理）
+│   ├── engine.py            # 事件驱动异步 Agent 引擎（流式拼片 + 并发调度 + 上下文 + 重试 + 熔断）
 │   ├── registry.py          # Pydantic v2 工具注册表与参数校验
 │   └── tools.py             # 基于 httpx.AsyncClient 的工具实现
 ├── tests/
-│   ├── test_chat.py         # CLI 渲染、确认回调、--resume /compact /sessions 与兼容测试
+│   ├── test_chat.py         # CLI 渲染、确认回调、/sessions /compact /trace /stats 与兼容测试
 │   ├── test_context.py      # Token 估算、截断、原子分组、滚动摘要与 15 轮节省率测试
-│   ├── test_engine.py       # 流式分片、并发调度、自动压缩与输出截断测试
+│   ├── test_engine.py       # 流式分片、并发调度、自动压缩、usage 提取、LLM 重试与 Doom-loop 测试
 │   ├── test_registry.py     # Pydantic Schema 生成、参数校验与审批护栏测试
+│   ├── test_retry.py        # 指数退避 + Full Jitter 与异常分类测试
 │   ├── test_session.py      # JSONL 追加写、快照重放、损坏行容错与 last 解析测试
-│   └── test_tools.py        # 基于 httpx.MockTransport 的无网络异步工具测试
+│   ├── test_tools.py        # 基于 httpx.MockTransport 的无网络异步工具与重试隔离测试
+│   └── test_trace.py        # 费用估算、瀑布渲染、SessionStats 与 TraceStore 测试
 ├── .env.example
 ├── .gitignore
 ├── DESIGN.md                # 架构设计与安全不变量文档
@@ -209,14 +219,13 @@ ruff check .
 pytest -v
 ```
 
-当前共包含 **48 个**无网络异步测试，不访问真实外部服务，也不消耗 API 额度。
+当前共包含 **61 个**无网络异步测试，不访问真实外部服务，也不消耗 API 额度。
 
 ## 已知限制与后续演进
 
-当前已完成 **M7**，后续计划详见 [ROADMAP.md](ROADMAP.md)：
+当前处于 **v0.3.0（M8 完成）**，下一阶段 **M9** 详见 [ROADMAP.md](ROADMAP.md)：
 
-- **可观测性与韧性**：尚未做 Turn/Span 结构化 Token/成本 Trace、指数退避重试与死循环熔断（将在 **M8** 解决）
-- **统一策略引擎与网页读取**：尚未做风险分级策略、`fetch_url`（SSRF 防护）与外部数据边界标签隔离（将在 **M9** 解决）
+- **统一策略引擎与网页读取**：将在 **M9** 把 `requires_approval` 升级为声明式风险分级策略（`READ_ONLY / NETWORK / SIDE_EFFECT`），增加带 SSRF 纵深防御的 `fetch_url` 与外部数据边界标签隔离，并补充安全回归验证。
 
 ## 开发里程碑
 
@@ -226,7 +235,8 @@ pytest -v
 | M5 | 仓库卫生清理、PEP 621 `pyproject.toml`、`ruff` + `pytest` 与 GitHub Actions CI |
 | M6 | 事件驱动异步引擎、流式 `tool_calls` 分片拼接、多工具并发、Pydantic v2 注册表与 Reasoning 清洗（`v0.2.0`） |
 | M7 | 上下文工程（原子分组 + 头尾截断 + 滚动摘要压缩）、Append-only JSONL 会话持久化与 `--resume` / `/compact` / `/sessions` |
-| M8–M9 | 详见 [ROADMAP.md](ROADMAP.md) |
+| M8 | Turn/Span 结构化 Trace（`/trace` `/stats`）、Full Jitter 指数退避重试与 Doom-loop 死循环熔断（`v0.3.0`） |
+| M9 | 详见 [ROADMAP.md](ROADMAP.md) |
 
 ## License
 

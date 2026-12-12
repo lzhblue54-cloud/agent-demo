@@ -26,6 +26,7 @@ from .events import (
 )
 from .session import SessionStore
 from .tools import build_default_registry
+from .trace import SessionStats, TraceStore
 
 
 def _configure_console_encoding() -> None:
@@ -100,6 +101,7 @@ async def render_turn(
     show_reasoning: bool = False,
     approval_handler: ApprovalHandler = cli_approval_handler,
     on_compacted: Callable[[ContextCompacted], None] | None = None,
+    on_completed: Callable[[TurnCompleted], None] | None = None,
 ) -> int:
     """消费引擎事件流并实时渲染到终端，返回退出码（0 成功，1 失败）。"""
     on_open_line = False
@@ -145,8 +147,9 @@ async def render_turn(
                 print()
                 on_open_line = False
                 reasoning_header_printed = False
+            tag = "[tool][熔断]" if event.circuit_broken else "[tool]"
             print(
-                f"[tool] {event.name}({event.arguments}) -> {event.result} "
+                f"{tag} {event.name}({event.arguments}) -> {event.result} "
                 f"({event.duration_ms:.0f}ms)"
             )
         elif isinstance(event, ErrorEvent):
@@ -157,6 +160,8 @@ async def render_turn(
         elif isinstance(event, TurnCompleted):
             if on_open_line:
                 print()
+            if on_completed is not None:
+                on_completed(event)
 
     return 0
 
@@ -175,6 +180,8 @@ async def _run_repl(
         list(initial_messages) if initial_messages is not None else new_messages()
     )
     active_store = store or SessionStore()
+    trace_store = TraceStore(active_store.sessions_dir)
+    stats = SessionStats()
     active_session_id = resume_id
 
     active_session = session
@@ -183,7 +190,9 @@ async def _run_repl(
 
     if resume_id is not None:
         print(f"已恢复会话 {resume_id}（当前共 {len(messages)} 条消息）")
-    print("输入问题，/exit 退出，/reset 清空，/compact 压缩上下文，/sessions 查看历史")
+    print(
+        "输入问题，/exit 退出，/reset 清空，/compact 压缩，/sessions 历史，/trace 链路，/stats 统计"
+    )
 
     while True:
         try:
@@ -198,7 +207,14 @@ async def _run_repl(
         if command == "/reset":
             messages = new_messages()
             active_session_id = None
+            stats = SessionStats()
             print("上下文已清空")
+            continue
+        if command == "/trace":
+            print(stats.format_last_trace())
+            continue
+        if command == "/stats":
+            print(stats.format_stats())
             continue
         if command == "/sessions":
             sessions = active_store.list_sessions(limit=10)
@@ -243,11 +259,23 @@ async def _run_repl(
             nonlocal compacted_in_turn
             compacted_in_turn = True
 
+        def _record_completed(
+            event: TurnCompleted,
+            *,
+            current_stats: SessionStats = stats,
+            session_id: str | None = active_session_id,
+        ) -> None:
+            if event.trace is not None:
+                current_stats.record(event.trace)
+                if session_id is not None:
+                    trace_store.append_trace(session_id, event.trace)
+
         status = await render_turn(
             engine,
             messages,
             show_reasoning=show_reasoning,
             on_compacted=_mark_compacted,
+            on_completed=_record_completed,
         )
         if compacted_in_turn:
             active_store.append_snapshot(active_session_id, messages)
