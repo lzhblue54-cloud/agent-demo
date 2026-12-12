@@ -1,8 +1,9 @@
 """事件驱动异步 Agent 引擎：流式增量分片拼接、多工具并发调度与 Reasoning 清洗。"""
 
 import asyncio
+import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -30,6 +31,8 @@ from .events import (
     TurnCompleted,
 )
 from .registry import ToolRegistry
+from .retry import RetryPolicy, is_retryable_llm_error, retry_async
+from .trace import SpanRecord, TurnTrace, estimate_cost_usd
 
 MAX_TOOL_ROUNDS = 10
 
@@ -45,6 +48,19 @@ SYSTEM_PROMPT = """你是一个命令行助手，可以查询天气、发送邮�
 
 _OPEN_THINK_TAG = "<think>"
 _CLOSE_THINK_TAG = "</think>"
+_DOOM_LOOP_MESSAGE = (
+    "检测到重复调用同一工具与相同参数，已触发死循环熔断。"
+    "请停止重复尝试，改换查询策略或直接向用户说明当前限制。"
+)
+
+
+def _canonical_tool_fingerprint(name: str, raw_arguments: str) -> tuple[str, str]:
+    """对工具名与参数做规范 JSON 序列化，消除键序差异以识别重复调用。"""
+    try:
+        parsed = json.loads(raw_arguments)
+    except (json.JSONDecodeError, TypeError):
+        return name, raw_arguments.strip()
+    return name, json.dumps(parsed, sort_keys=True, ensure_ascii=False)
 
 
 def new_messages() -> list[dict[str, object]]:
@@ -177,6 +193,9 @@ class AgentEngine:
         max_tool_rounds: int = MAX_TOOL_ROUNDS,
         context_config: ContextConfig | None = None,
         summarizer: SummaryFn | None = None,
+        retry_policy: RetryPolicy | None = None,
+        doom_loop_threshold: int = 2,
+        retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.client = client
         self.model = model
@@ -184,6 +203,10 @@ class AgentEngine:
         self.max_tool_rounds = max_tool_rounds
         self.context_config = context_config or ContextConfig()
         self.summarizer = summarizer or build_llm_summarizer(client, model)
+        self.retry_policy = retry_policy or RetryPolicy()
+        self.doom_loop_threshold = max(2, doom_loop_threshold)
+        self._retry_sleep = retry_sleep
+        self._turn_counter = 0
 
     async def compact(
         self,
@@ -209,11 +232,19 @@ class AgentEngine:
         approval_handler: ApprovalHandler | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """执行一轮用户请求的模型推理与并发工具调用，持续产出结构化事件。"""
+        self._turn_counter += 1
+        turn_index = self._turn_counter
         turn_start = time.perf_counter()
         ttft_ms: float | None = None
+        spans: list[SpanRecord] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        circuit_breaks = 0
+        fingerprint_counts: dict[tuple[str, str], int] = {}
 
         try:
             compaction = await self.compact(messages, force=False)
+            compacted_flag = compaction.compacted
             if compaction.compacted:
                 yield ContextCompacted(
                     before_tokens=compaction.before_tokens,
@@ -223,18 +254,50 @@ class AgentEngine:
                 )
 
             for round_index in range(1, self.max_tool_rounds + 1):
-                stream = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    tools=self.registry.schemas(),
-                    stream=True,
+                round_start = time.perf_counter()
+                round_offset_ms = (round_start - turn_start) * 1000
+                round_retries = 0
+
+                def _record_llm_retry(
+                    _retry_num: int, _exc: Exception, _delay: float
+                ) -> None:
+                    nonlocal round_retries
+                    round_retries += 1
+
+                async def _create_stream() -> object:
+                    return await self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=self.registry.schemas(),
+                        stream=True,
+                        stream_options={"include_usage": True},
+                    )
+
+                stream = await retry_async(
+                    _create_stream,
+                    policy=self.retry_policy,
+                    is_retryable=is_retryable_llm_error,
+                    sleep=self._retry_sleep,
+                    on_retry=_record_llm_retry,
                 )
 
                 splitter = _ThinkTagSplitter()
                 visible_parts: list[str] = []
                 tool_buffers: dict[int, _ToolCallBuffer] = {}
+                round_prompt_tokens = 0
+                round_completion_tokens = 0
 
                 async for chunk in stream:
+                    # 流式模式下 usage 常在 choices 为空的收尾 chunk 到达，必须先提取再判 choices。
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        p_tok = getattr(usage, "prompt_tokens", None)
+                        c_tok = getattr(usage, "completion_tokens", None)
+                        if p_tok is not None:
+                            round_prompt_tokens = int(p_tok)
+                        if c_tok is not None:
+                            round_completion_tokens = int(c_tok)
+
                     choices = getattr(chunk, "choices", None)
                     if not choices:
                         continue
@@ -273,16 +336,46 @@ class AgentEngine:
                         visible_parts.append(piece)
                         yield TokenDelta(text=piece)
 
+                prompt_tokens += round_prompt_tokens
+                completion_tokens += round_completion_tokens
+                spans.append(
+                    SpanRecord(
+                        kind="llm",
+                        name=f"round-{round_index}",
+                        start_offset_ms=round_offset_ms,
+                        duration_ms=(time.perf_counter() - round_start) * 1000,
+                        status="ok",
+                        detail=f"in={round_prompt_tokens}, out={round_completion_tokens}",
+                        retries=round_retries,
+                    )
+                )
+
                 visible_content = "".join(visible_parts)
 
                 if not tool_buffers:
                     messages.append({"role": "assistant", "content": visible_content})
                     total_ms = (time.perf_counter() - turn_start) * 1000
+                    turn_trace = TurnTrace(
+                        turn_index=turn_index,
+                        model=self.model,
+                        rounds=round_index,
+                        ttft_ms=ttft_ms,
+                        total_ms=total_ms,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        estimated_cost_usd=estimate_cost_usd(
+                            self.model, prompt_tokens, completion_tokens
+                        ),
+                        compacted=compacted_flag,
+                        circuit_breaks=circuit_breaks,
+                        spans=tuple(spans),
+                    )
                     yield TurnCompleted(
                         rounds=round_index,
                         ttft_ms=ttft_ms,
                         total_ms=total_ms,
                         content=visible_content,
+                        trace=turn_trace,
                     )
                     return
 
@@ -314,7 +407,12 @@ class AgentEngine:
                     }
                 )
 
+                call_flags: list[tuple[_AssembledToolCall, bool]] = []
                 for call in assembled_calls:
+                    fp = _canonical_tool_fingerprint(call.name, call.arguments)
+                    fingerprint_counts[fp] = fingerprint_counts.get(fp, 0) + 1
+                    broken = fingerprint_counts[fp] >= self.doom_loop_threshold
+                    call_flags.append((call, broken))
                     yield ToolCallStart(
                         call_id=call.id,
                         name=call.name,
@@ -326,10 +424,23 @@ class AgentEngine:
 
                 async def _run_one(
                     call: _AssembledToolCall,
+                    *,
+                    broken: bool,
                     lock: asyncio.Lock = approval_lock,
                     queue: asyncio.Queue[AgentEvent | None] = pending_events,
-                ) -> tuple[_AssembledToolCall, str, str, float, bool]:
+                ) -> tuple[_AssembledToolCall, str, str, float, bool, bool, float]:
                     started = time.perf_counter()
+                    offset_ms = (started - turn_start) * 1000
+                    if broken:
+                        return (
+                            call,
+                            call.arguments,
+                            _DOOM_LOOP_MESSAGE,
+                            0.0,
+                            False,
+                            True,
+                            offset_ms,
+                        )
                     display_args, result, ok = await self.registry.execute(
                         call.name,
                         call.arguments,
@@ -344,10 +455,10 @@ class AgentEngine:
                         ),
                     )
                     duration_ms = (time.perf_counter() - started) * 1000
-                    return call, display_args, result, duration_ms, ok
+                    return call, display_args, result, duration_ms, ok, False, offset_ms
 
                 batch_task = asyncio.gather(
-                    *(_run_one(call) for call in assembled_calls)
+                    *(_run_one(call, broken=broken) for call, broken in call_flags)
                 )
                 batch_task.add_done_callback(
                     lambda _, q=pending_events: q.put_nowait(None)
@@ -360,7 +471,38 @@ class AgentEngine:
                     yield queued_event
 
                 batch_results = await batch_task
-                for call, display_args, result, duration_ms, ok in batch_results:
+                for (
+                    call,
+                    display_args,
+                    result,
+                    duration_ms,
+                    ok,
+                    broken,
+                    offset_ms,
+                ) in batch_results:
+                    if broken:
+                        circuit_breaks += 1
+                        span_status: Literal[
+                            "ok", "error", "denied", "circuit_broken"
+                        ] = "circuit_broken"
+                    elif result.startswith(("用户取消", "工具执行被拒绝")):
+                        span_status = "denied"
+                    elif ok:
+                        span_status = "ok"
+                    else:
+                        span_status = "error"
+
+                    spans.append(
+                        SpanRecord(
+                            kind="tool",
+                            name=call.name,
+                            start_offset_ms=offset_ms,
+                            duration_ms=duration_ms,
+                            status=span_status,
+                            detail=display_args[:80],
+                        )
+                    )
+
                     stored_result = truncate_tool_output(
                         result,
                         max_chars=self.context_config.max_tool_output_chars,
@@ -372,6 +514,7 @@ class AgentEngine:
                         result=stored_result,
                         duration_ms=duration_ms,
                         ok=ok,
+                        circuit_broken=broken,
                     )
                     messages.append(
                         {

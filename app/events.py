@@ -3,6 +3,8 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from .trace import TurnTrace
+
 ApprovalHandler = Callable[[str, dict[str, object]], Awaitable[bool]]
 
 
@@ -48,6 +50,7 @@ class ToolCallEnd:
     result: str
     duration_ms: float
     ok: bool
+    circuit_broken: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +71,7 @@ class TurnCompleted:
     ttft_ms: float | None
     total_ms: float
     content: str
+    trace: TurnTrace | None = None
 
 
 @dataclass(frozen=True, slots=True)
