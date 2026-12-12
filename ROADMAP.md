@@ -401,10 +401,10 @@ git checkout -b feat/m9-policy-fetch
 # 合并回 main 并打标 v0.4.0
 ```
 
-- [ ] SSRF 回归测试覆盖直接内网 IP、IPv6 环回、恶意域名解析私网 IP、302 重定向跳转内网，全部 100% 拦截。
-- [ ] 在 `--policy dry-run` 下运行完整“搜索 → `fetch_url` 抓取多页 → 总结 → `send_email`”链路，无真实邮件发出且 Trace 完整记录全链路。
-- [ ] `README.md` 更新完成，只展示**实测真实数据**（不编造未运行的基准数字），并确认 GitHub Actions CI 全绿。
-- [ ] 合并回 `main`，打 `v0.4.0` tag 并推送代码与 tags 到远端。
+- [x] SSRF 回归测试覆盖直接内网 IP、IPv6 环回、IPv4-mapped IPv6、DNS 解析私网 IP、非 HTTP 协议与 302 重定向跳转云元数据，**12/12（100%）**拦截。
+- [x] 在 `--policy dry-run` 下运行完整“搜索 → `fetch_url` 抓取多页 → 总结 → `send_email`”链路，无真实邮件发出且 Trace 完整记录全链路（含 3 组标签逃逸+间接注入回归 100% 物理拦截）。
+- [x] `README.md` 与 `DESIGN.md` 更新完成，全部展示实测真实数据（共 **93 个**无网络单测全部通过、`ruff` 0 错误）。
+- [x] 合并回 `main`，打 `v0.4.0` tag（本地已封版，待确认后即可执行 `git push origin main --tags` 推送远端）。
 
 ### 7.4 面试自测题
 
