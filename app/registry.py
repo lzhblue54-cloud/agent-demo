@@ -138,7 +138,7 @@ class ToolRegistry:
         except ValidationError as exc:
             return display_arguments, None, _format_validation_error(exc)
 
-        return display_arguments, validated.model_dump(), None
+        return display_arguments, validated.model_dump(exclude_none=True), None
 
     async def invoke_validated(
         self, spec: ToolSpec, validated_args: dict[str, object]

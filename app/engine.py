@@ -64,13 +64,15 @@ def _canonical_tool_fingerprint(name: str, raw_arguments: str) -> tuple[str, str
 
 
 def new_messages() -> list[dict[str, object]]:
-    """创建只包含系统提示与当前本地日期的全新对话上下文。"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    content = (
-        f"{SYSTEM_PROMPT}\n"
-        f"当前本地日期：{today}（联网搜索“今天/本月/最新”时请参考此日期）。"
+    """创建包含强日期基准与系统提示的全新对话上下文。"""
+    now = datetime.now()
+    date_line = (
+        f"当前本地日期：{now.strftime('%Y-%m-%d')}（{now.year}年{now.month}月）。"
+        "用户询问“今天/本周/本月/今年/最新”时必须严格以此日期为基准，"
+        "并在调用 search_web 时优先使用 time_range（day/week/month/year），"
+        "严禁擅自回退为 2024/2025 等历史年份。"
     )
-    return [{"role": "system", "content": content}]
+    return [{"role": "system", "content": f"{date_line}\n{SYSTEM_PROMPT}"}]
 
 
 def _format_api_error(exc: Exception) -> str:

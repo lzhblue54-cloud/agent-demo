@@ -94,7 +94,7 @@ def test_chat_module_preserves_backward_compatible_exports() -> None:
     assert callable(chat.main)
     system_msg = chat._new_messages()[0]
     assert system_msg["role"] == "system"
-    assert "当前本地日期：" in str(system_msg["content"])
+    assert str(system_msg["content"]).startswith("当前本地日期：")
     assert "命令行助手" in chat.SYSTEM_PROMPT
     assert "上下文记忆" in chat.SYSTEM_PROMPT
 
