@@ -3,8 +3,9 @@
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from functools import partial
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -47,6 +48,17 @@ WEATHER_DESCRIPTIONS = {
 }
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+TimeRange = Literal["day", "week", "month", "year"]
+_VALID_TIME_RANGES = frozenset({"day", "week", "month", "year"})
+
+
+def _search_web_description() -> str:
+    today = datetime.now().strftime("%Y-%m-%d")
+    return (
+        f"联网搜索（当前日期：{today}），返回网页标题、链接和内容摘要；"
+        "查询今天/本周/本月/最新动态时优先传 time_range（day/week/month/year），"
+        "严禁将年份回退为旧年份"
+    )
 
 
 class WeatherArgs(BaseModel):
@@ -71,6 +83,13 @@ class SearchWebArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     query: NonEmptyStr = Field(..., description="搜索关键词")
     count: int = Field(default=5, ge=1, le=10, description="返回结果数量")
+    time_range: TimeRange | None = Field(
+        default=None,
+        description=(
+            "按发布时间过滤（day=近1天，week=近1周，month=近1月，year=近1年）；"
+            "查询今天/本周/本月/最新资讯时优先传入"
+        ),
+    )
 
 
 def _format_exception_detail(exc: Exception) -> str:
@@ -196,6 +215,7 @@ async def get_weather(
 async def search_web(
     query: str,
     count: int = 5,
+    time_range: TimeRange | None = None,
     *,
     client: httpx.AsyncClient | None = None,
     retry_policy: RetryPolicy | None = None,
@@ -209,6 +229,12 @@ async def search_web(
         return "搜索失败：查询内容不能为空"
     if type(count) is not int or not 1 <= count <= 10:
         return "搜索失败：count 必须是 1-10 的整数"
+    if time_range is not None and time_range not in _VALID_TIME_RANGES:
+        return "搜索失败：time_range 必须是 day/week/month/year 之一"
+
+    payload: dict[str, object] = {"query": query, "max_results": count}
+    if time_range is not None:
+        payload["time_range"] = time_range
 
     async def _post(http_client: httpx.AsyncClient) -> str:
         response = await request_with_retry(
@@ -218,7 +244,7 @@ async def search_web(
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={"query": query, "max_results": count},
+                json=payload,
                 timeout=SEARCH_TIMEOUT_SECONDS,
             ),
             policy=retry_policy,
@@ -277,7 +303,7 @@ def build_default_registry(http_client: httpx.AsyncClient | None = None) -> Tool
             ),
             ToolSpec(
                 name="search_web",
-                description="联网搜索，返回网页标题、链接和内容摘要；适合查询最新信息",
+                description=_search_web_description(),
                 args_model=SearchWebArgs,
                 func=search_fn,
                 requires_approval=False,
@@ -303,7 +329,7 @@ SEND_EMAIL_TOOL_SCHEMA = ToolSpec(
 
 SEARCH_TOOL_SCHEMA = ToolSpec(
     name="search_web",
-    description="联网搜索，返回网页标题、链接和内容摘要；适合查询最新信息",
+    description=_search_web_description(),
     args_model=SearchWebArgs,
     func=search_web,
 ).to_openai_schema()

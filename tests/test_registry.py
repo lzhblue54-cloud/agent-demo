@@ -119,3 +119,20 @@ async def test_registry_catches_sync_and_async_tool_exceptions() -> None:
 
     assert not ok1 and "工具执行失败（RuntimeError）：sync failed for 北京" == res1
     assert not ok2 and "工具执行失败（ValueError）：async failed for Python:5" == res2
+
+
+@pytest.mark.asyncio
+async def test_search_schema_includes_time_range_and_current_date_and_validates_literal() -> None:
+    registry = build_default_registry()
+    search_schema = next(
+        s for s in registry.schemas() if s["function"]["name"] == "search_web"
+    )
+    assert "当前日期：" in search_schema["function"]["description"]
+    props = search_schema["function"]["parameters"]["properties"]
+    assert "time_range" in props
+
+    _, result, ok = await registry.execute(
+        "search_web", '{"query": "AI Agent", "time_range": "decade"}'
+    )
+    assert ok is False
+    assert result.startswith("工具参数错误：")

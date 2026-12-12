@@ -267,3 +267,43 @@ async def test_send_email_never_retries_on_timeout() -> None:
 
     assert calls == 1
     assert "发送失败：ReadTimeout" in result
+
+
+@pytest.mark.asyncio
+async def test_search_passes_time_range_to_tavily_and_rejects_invalid_value() -> None:
+    captured_payload: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured_payload.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "本月动态",
+                        "url": "https://example.com/recent",
+                        "content": "最新更新",
+                        "score": 0.95,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with patch.dict(os.environ, {"TAVILY_API_KEY": "test-key"}):
+            result = await tools.search_web(
+                "AI Agent", count=3, time_range="month", client=client
+            )
+            bad = await tools.search_web(
+                "AI Agent", time_range="century", client=client  # type: ignore[arg-type]
+            )
+
+    assert "1. 本月动态" in result
+    assert captured_payload == {
+        "query": "AI Agent",
+        "max_results": 3,
+        "time_range": "month",
+    }
+    assert bad == "搜索失败：time_range 必须是 day/week/month/year 之一"
