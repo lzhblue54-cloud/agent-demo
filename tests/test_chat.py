@@ -172,20 +172,30 @@ async def test_run_repl_exits_cleanly_on_keyboard_interrupt_and_eof(
 
 
 def test_parse_args_supports_resume_policy_and_show_reasoning() -> None:
-    show, resume, policy, parts = cli._parse_args(
-        ["--show-reasoning", "--resume", "last", "--policy", "dry-run"]
+    show, resume, policy, mcp_cfg, parts = cli._parse_args(
+        [
+            "--show-reasoning",
+            "--resume",
+            "last",
+            "--policy",
+            "dry-run",
+            "--mcp-config",
+            "custom.mcp.json",
+        ]
     )
     assert show is True
     assert resume == "last"
     assert policy is PolicyMode.DRY_RUN
+    assert mcp_cfg == "custom.mcp.json"
     assert parts == []
 
-    show2, resume2, policy2, parts2 = cli._parse_args(
-        ["--resume=s-1", "--policy=strict", "继续追问"]
+    show2, resume2, policy2, mcp_cfg2, parts2 = cli._parse_args(
+        ["--resume=s-1", "--policy=strict", "--mcp-config=a.json", "继续追问"]
     )
     assert show2 is False
     assert resume2 == "s-1"
     assert policy2 is PolicyMode.STRICT
+    assert mcp_cfg2 == "a.json"
     assert parts2 == ["继续追问"]
 
     with pytest.raises(ValueError):
@@ -193,6 +203,9 @@ def test_parse_args_supports_resume_policy_and_show_reasoning() -> None:
 
     with pytest.raises(ValueError):
         cli._parse_args(["--policy", "invalid-mode"])
+
+    with pytest.raises(ValueError):
+        cli._parse_args(["--mcp-config"])
 
 
 def test_main_returns_exit_code_2_when_resume_session_missing(tmp_path: Path) -> None:
@@ -291,7 +304,9 @@ async def test_run_repl_stats_and_trace_commands_and_trace_jsonl(
     )
     engine = AgentEngine(client, "deepseek-chat", ToolRegistry())
     fake_session = SimpleNamespace(
-        prompt_async=AsyncMock(side_effect=["天气如何", "/trace", "/stats", "/exit"])
+        prompt_async=AsyncMock(
+            side_effect=["天气如何", "/trace", "/stats", "/mcp", "/exit"]
+        )
     )
 
     with patch("sys.stdout", new_callable=io.StringIO) as stdout:
@@ -306,6 +321,77 @@ async def test_run_repl_stats_and_trace_commands_and_trace_jsonl(
     assert "Turn #1" in output
     assert "[llm ] round-1" in output
     assert "Tokens: 100 (prompt=80, completion=20)" in output
+    assert "当前未连接任何 MCP Server" in output
     trace_files = list(tmp_path.glob("*.trace.jsonl"))
     assert len(trace_files) == 1
     assert '"prompt_tokens": 80' in trace_files[0].read_text(encoding="utf-8")
+
+
+def test_main_returns_exit_code_2_when_mcp_config_missing(tmp_path: Path) -> None:
+    missing_cfg = tmp_path / "missing.mcp.json"
+    with (
+        patch("app.cli.load_dotenv"),
+        patch.dict(
+            os.environ,
+            {
+                "LLM_API_KEY": "k",
+                "LLM_BASE_URL": "https://api.example.com/v1",
+                "MODEL": "m",
+            },
+            clear=True,
+        ),
+        patch("sys.stdout", new_callable=io.StringIO) as stdout,
+    ):
+        exit_code = cli.main(["--mcp-config", str(missing_cfg)])
+
+    assert exit_code == 2
+    assert "MCP 配置文件不存在" in stdout.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_run_repl_mcp_command_prints_connected_servers(tmp_path: Path) -> None:
+    from contextlib import AsyncExitStack
+
+    from app.mcp_client import MCPClientManager, MCPDiscoveredTool, MCPServerStatus
+    from app.policy import RiskTier
+
+    async with AsyncExitStack() as stack:
+        manager = MCPClientManager(stack)
+        manager._statuses = [  # noqa: SLF001
+            MCPServerStatus(
+                name="notes",
+                connected=True,
+                trust_annotations=False,
+                tools=[
+                    MCPDiscoveredTool(
+                        server_name="notes",
+                        remote_name="echo_note",
+                        registered_name="mcp__notes__echo_note",
+                        description="回显",
+                        input_schema={"type": "object", "properties": {}},
+                        risk_tier=RiskTier.SIDE_EFFECT,
+                    )
+                ],
+            )
+        ]
+        engine = AgentEngine(
+            SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace())),
+            "test-model",
+            ToolRegistry(),
+        )
+        fake_session = SimpleNamespace(
+            prompt_async=AsyncMock(side_effect=["/mcp", "/exit"])
+        )
+
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            exit_code = await cli._run_repl(
+                engine,
+                session=fake_session,  # type: ignore[arg-type]
+                store=SessionStore(tmp_path),
+                mcp_manager=manager,
+            )
+
+    output = stdout.getvalue()
+    assert exit_code == 0
+    assert "notes [已连接]" in output
+    assert "mcp__notes__echo_note" in output
