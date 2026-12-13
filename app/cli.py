@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import httpx
@@ -24,6 +25,7 @@ from .events import (
     ToolCallEnd,
     TurnCompleted,
 )
+from .mcp_client import MCPClientManager, load_mcp_config
 from .policy import PolicyEngine, PolicyMode
 from .session import SessionStore
 from .tools import build_default_registry
@@ -175,6 +177,7 @@ async def _run_repl(
     store: SessionStore | None = None,
     resume_id: str | None = None,
     initial_messages: list[dict[str, object]] | None = None,
+    mcp_manager: MCPClientManager | None = None,
 ) -> int:
     """运行共享上下文的交互式多轮对话，支持持久化、恢复与手动压缩。"""
     messages = (
@@ -192,7 +195,8 @@ async def _run_repl(
     if resume_id is not None:
         print(f"已恢复会话 {resume_id}（当前共 {len(messages)} 条消息）")
     print(
-        "输入问题，/exit 退出，/reset 清空，/compact 压缩，/sessions 历史，/trace 链路，/stats 统计"
+        "输入问题，/exit 退出，/reset 清空，/compact 压缩，/sessions 历史，"
+        "/trace 链路，/stats 统计，/mcp 工具"
     )
 
     while True:
@@ -216,6 +220,15 @@ async def _run_repl(
             continue
         if command == "/stats":
             print(stats.format_stats())
+            continue
+        if command == "/mcp":
+            if mcp_manager is None:
+                print(
+                    "当前未连接任何 MCP Server"
+                    "（可在项目根目录创建 .mcp.json 或传入 --mcp-config）"
+                )
+            else:
+                print(mcp_manager.format_status())
             continue
         if command == "/sessions":
             sessions = active_store.list_sessions(limit=10)
@@ -297,11 +310,14 @@ def _parse_policy_mode(raw: str) -> PolicyMode:
         ) from exc
 
 
-def _parse_args(argv: list[str]) -> tuple[bool, str | None, PolicyMode, list[str]]:
-    """解析可选标志与位置参数，支持 --show-reasoning、--resume 与 --policy。"""
+def _parse_args(
+    argv: list[str],
+) -> tuple[bool, str | None, PolicyMode, str | None, list[str]]:
+    """解析可选标志与位置参数，支持 --show-reasoning、--resume、--policy 与 --mcp-config。"""
     show_reasoning = False
     resume_ref: str | None = None
     policy_mode = PolicyMode.DEFAULT
+    mcp_config: str | None = None
     prompt_parts: list[str] = []
     idx = 0
     while idx < len(argv):
@@ -328,10 +344,20 @@ def _parse_args(argv: list[str]) -> tuple[bool, str | None, PolicyMode, list[str
             if not value:
                 raise ValueError("--policy 需要指定 default / strict / dry-run")
             policy_mode = _parse_policy_mode(value)
+        elif not prompt_parts and arg == "--mcp-config":
+            if idx + 1 >= len(argv) or not argv[idx + 1].strip():
+                raise ValueError("--mcp-config 需要指定配置文件路径")
+            idx += 1
+            mcp_config = argv[idx].strip()
+        elif not prompt_parts and arg.startswith("--mcp-config="):
+            value = arg.split("=", 1)[1].strip()
+            if not value:
+                raise ValueError("--mcp-config 需要指定配置文件路径")
+            mcp_config = value
         else:
             prompt_parts.append(arg)
         idx += 1
-    return show_reasoning, resume_ref, policy_mode, prompt_parts
+    return show_reasoning, resume_ref, policy_mode, mcp_config, prompt_parts
 
 
 async def _main_async(argv: list[str] | None = None) -> int:
@@ -350,10 +376,20 @@ async def _main_async(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        show_reasoning, resume_ref, policy_mode, prompt_parts = _parse_args(
+        show_reasoning, resume_ref, policy_mode, mcp_config, prompt_parts = _parse_args(
             sys.argv[1:] if argv is None else argv
         )
     except ValueError as exc:
+        print(str(exc))
+        return 2
+
+    mcp_configs = []
+    try:
+        if mcp_config is not None:
+            mcp_configs = load_mcp_config(Path(mcp_config))
+        elif (project_root / ".mcp.json").is_file():
+            mcp_configs = load_mcp_config(project_root / ".mcp.json")
+    except (FileNotFoundError, ValueError) as exc:
         print(str(exc))
         return 2
 
@@ -373,8 +409,14 @@ async def _main_async(argv: list[str] | None = None) -> int:
         base_url=required["LLM_BASE_URL"],
     )
     try:
-        async with httpx.AsyncClient() as http_client:
+        async with AsyncExitStack() as exit_stack:
+            http_client = await exit_stack.enter_async_context(httpx.AsyncClient())
             registry = build_default_registry(http_client=http_client)
+            mcp_manager = MCPClientManager(exit_stack)
+            if mcp_configs:
+                await mcp_manager.connect_all(mcp_configs)
+                mcp_manager.register_tools(registry)
+
             engine = AgentEngine(
                 client=client,
                 model=required["MODEL"] or "",
@@ -384,12 +426,20 @@ async def _main_async(argv: list[str] | None = None) -> int:
             if not prompt_parts:
                 if policy_mode is not PolicyMode.DEFAULT:
                     print(f"[policy] 安全策略模式：{policy_mode.value}")
+                for status in mcp_manager.statuses:
+                    if status.connected:
+                        print(
+                            f"[mcp] 已连接 {status.name}（发现 {len(status.tools)} 个工具）"
+                        )
+                    else:
+                        print(f"[mcp] 连接失败 {status.name}：{status.error}")
                 return await _run_repl(
                     engine,
                     show_reasoning=show_reasoning,
                     store=store,
                     resume_id=resume_id,
                     initial_messages=initial_messages,
+                    mcp_manager=mcp_manager,
                 )
 
             messages = (

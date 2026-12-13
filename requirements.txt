@@ -1,4 +1,5 @@
 httpx
+mcp
 openai
 prompt_toolkit
 pydantic
