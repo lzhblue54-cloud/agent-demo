@@ -127,7 +127,30 @@ pytest -v
 
 ## 快速开始
 
-### 1. 安装与配置
+### 1. 一键快速启动（推荐）
+
+仓库根目录提供跨平台启动脚本，首次运行会自动创建 `.venv`、安装依赖，并在缺少 `.env` 时从 `.env.example` 生成配置模板：
+
+```powershell
+# Windows PowerShell（支持透传所有启动参数）
+.\start.ps1
+.\start.ps1 --policy dry-run
+.\start.ps1 --resume last
+
+# Windows CMD / 双击启动
+start.cmd
+start.cmd --policy dry-run
+```
+
+```bash
+# macOS / Linux / Git Bash
+./start.sh
+./start.sh --policy dry-run
+```
+
+> 首次自动生成 `.env` 后，请按第 2 节填写 `LLM_API_KEY` 等配置再重新执行启动脚本。
+
+### 2. 手动安装与配置
 
 - 环境要求：Python 3.12 及以上（开发验证环境为 Python 3.14）
 
@@ -149,7 +172,7 @@ RESEND_API_KEY=re_...
 TAVILY_API_KEY=tvly-...
 ```
 
-### 2. 启动参数与交互命令
+### 3. 启动参数与交互命令
 
 ```powershell
 python -m app                      # 默认策略多轮交互（兼容 python -m app.chat 与 agent-chat）
@@ -194,7 +217,10 @@ agent-demo/
 ├── DESIGN.md                       # 架构设计与安全不变量文档
 ├── ROADMAP.md                      # 项目演进路线图与版本规划
 ├── pyproject.toml                  # PEP 621 项目配置与工具链设置
-└── requirements.txt
+├── requirements.txt
+├── start.cmd                       # Windows CMD / 双击一键启动脚本
+├── start.ps1                       # Windows PowerShell 一键启动脚本
+└── start.sh                        # macOS / Linux 一键启动脚本
 ```
 
 ---
