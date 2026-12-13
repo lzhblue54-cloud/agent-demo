@@ -49,16 +49,17 @@
 
 | 模块 | 职责与边界 |
 | :--- | :--- |
-| `app/cli.py` | 终端适配器：`prompt_toolkit` 异步行编辑、事件流渲染、`--policy`/`--resume`/`--show-reasoning`、`/trace`/`/stats`/`/sessions`/`/compact` |
+| `app/cli.py` | 终端适配器：`prompt_toolkit` 异步行编辑、事件流渲染、`--policy`/`--resume`/`--show-reasoning`/`--mcp-config`、`/trace`/`/stats`/`/sessions`/`/compact`/`/mcp`（通过 `AsyncExitStack` 托管 MCP 子进程） |
 | `app/events.py` | 强类型事件联合体（`TokenDelta`、`ReasoningDelta`、`ToolCallStart`、`ApprovalRequired`、`ToolCallEnd`、`ContextCompacted`、`TurnCompleted`、`ErrorEvent`）与 `ApprovalHandler` 协议 |
 | `app/engine.py` | 核心异步状态机：流式分片聚合、Reasoning 清洗、Doom-loop 熔断、并发编排与 Trace 采集（0 处 `print/input`） |
-| `app/registry.py` | 基于 Pydantic v2（`strict=True, extra="forbid"`）的工具注册表：Schema 自动导出、中文校验报错翻译、策略裁决与异常隔离 |
+| `app/registry.py` | 工具注册表：同时支持 Pydantic v2（`strict=True, extra="forbid"`）与 MCP 原生 JSON Schema 校验、中文报错翻译、策略裁决与异常隔离 |
 | `app/context.py` | 中英文 Token 估算、70%/30% 工具输出截断、原子交互单元切分与滚动摘要压缩 |
 | `app/session.py` | Append-only `.sessions/<id>.jsonl` 持久化、快照重放、`last` 解析与半截损坏行跳过 |
 | `app/trace.py` | `SpanRecord` / `TurnTrace` / `SessionStats` / `TraceStore`（`.trace.jsonl`），统计 TTFT、Token、估算费用与瀑布树渲染 |
 | `app/retry.py` | Full Jitter 指数退避重试与异常分类（仅对 429/5xx/网络超时生效） |
 | `app/policy.py` | `RiskTier`、`PolicyMode`、`PolicyDecision`、`PolicyEngine` 与防逃逸标签转义 |
-| `app/tools/` | 按职责拆分的工具包：`weather.py`（`READ_ONLY`）、`search.py`（`NETWORK`）、`fetch_url.py`（`NETWORK`）、`email.py`（`SIDE_EFFECT`） |
+| `app/mcp_client.py` | stdio MCP Client：配置加载（`.mcp.json`）、工具自动发现、`mcp__<server>__<tool>` 命名空间映射与 `ToolAnnotations` 风险解析 |
+| `app/tools/` | 按职责拆分的内置工具包：`weather.py`（`READ_ONLY`）、`search.py`（`NETWORK`）、`fetch_url.py`（`NETWORK`）、`email.py`（`SIDE_EFFECT`） |
 
 ---
 
@@ -96,7 +97,13 @@
 
 ### 5.3 外部不可信数据边界隔离
 
-所有 `NETWORK` 工具返回值写入对话历史前，先经 `sanitize_untrusted_tags` 将内容中伪造的 `<untrusted_tool_output` / `</untrusted_tool_output` 闭合标签转义为 `&lt;...`，再统一包裹于 `<untrusted_tool_output tool="..." trust="untrusted">` 内（Spotlighting）。
+所有 `NETWORK` 工具与标记为 `untrusted_output=True` 的外部工具（含全部 MCP 工具，无论其风险等级为 `NETWORK` 还是 `SIDE_EFFECT`）返回值写入对话历史前，先经 `sanitize_untrusted_tags` 将内容中伪造的 `<untrusted_tool_output` / `</untrusted_tool_output` 闭合标签转义为 `&lt;...`，再统一包裹于 `<untrusted_tool_output tool="..." trust="untrusted">` 内（Spotlighting）。
+
+### 5.4 外部 MCP Server 风险管控
+
+- **默认不信任声明**：未显式开启 `trustAnnotations: true` 时，外部 MCP 工具一律划为 `RiskTier.SIDE_EFFECT`（需人工确认 / `dry-run` 拦截）。
+- **显式降级条件**：仅当 `trustAnnotations: true` 且 MCP `ToolAnnotations` 声明 `readOnlyHint=true` 且非 `destructiveHint=true` 时降级为 `RiskTier.NETWORK`。
+- **单点故障隔离**：多台 MCP Server 启动时逐一初始化，单个 Server 崩溃或超时不会阻断内置工具与其他健康 Server。
 
 ---
 
@@ -111,4 +118,5 @@
 | Full Jitter 退避与只读/写隔离 | `tests/test_retry.py`、`tests/test_tools.py` | `httpx.MockTransport`、429/503 恢复、`send_email` 超时零重试 |
 | Trace 统计与瀑布树渲染 | `tests/test_trace.py` | 费用估算、`/trace` 与 `/stats` 聚合、`.trace.jsonl` |
 | SSRF 12 向量、策略矩阵与间接注入对抗 | `tests/test_fetch_url.py`、`tests/test_policy.py`、`tests/test_security_regression.py` | 12 组 SSRF 拦截、标签逃逸中和、多步研究流 `dry-run` 回归 |
-| CLI 参数、REPL 与交互输入 | `tests/test_chat.py` | `PromptSession` 异步 Mock、`--resume`/`--policy`/环境缺失退出码 |
+| stdio MCP 发现、动态校验与安全策略 | `tests/test_mcp_client.py`、`tests/fixtures/dummy_mcp_server.py` | 本地 Dummy MCP Server 通信、JSON Schema 前置校验、`trustAnnotations` 分级与并发隔离 |
+| CLI 参数、REPL 与交互输入 | `tests/test_chat.py` | `PromptSession` 异步 Mock、`--resume`/`--policy`/`--mcp-config`/环境缺失退出码 |

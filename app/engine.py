@@ -520,7 +520,8 @@ class AgentEngine:
                         and ok
                         and spec is not None
                         and self.policy_engine.should_wrap_untrusted(
-                            spec.effective_risk_tier
+                            spec.effective_risk_tier,
+                            untrusted_output=spec.untrusted_output,
                         )
                     ):
                         tool_message_content = self.policy_engine.wrap_untrusted_output(

@@ -55,9 +55,11 @@ class PolicyEngine:
             return PolicyDecision.DRY_RUN_BLOCK
         return PolicyDecision.REQUIRE_APPROVAL
 
-    def should_wrap_untrusted(self, risk_tier: RiskTier) -> bool:
-        """网络读取类工具返回值均需包裹不可信数据边界。"""
-        return risk_tier is RiskTier.NETWORK
+    def should_wrap_untrusted(
+        self, risk_tier: RiskTier, *, untrusted_output: bool = False
+    ) -> bool:
+        """网络读取类工具与外部不可信工具（如 MCP）返回值均需包裹数据边界。"""
+        return untrusted_output or risk_tier is RiskTier.NETWORK
 
     def format_dry_run_message(
         self, name: str, arguments: dict[str, object]

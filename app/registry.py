@@ -18,6 +18,7 @@ _FAILURE_PREFIXES = (
     "查询失败",
     "搜索失败",
     "抓取失败",
+    "MCP 工具失败",
     "工具执行失败",
     "工具执行被拒绝",
     "用户取消",
@@ -73,16 +74,49 @@ def _format_validation_error(exc: ValidationError) -> str:
     return f"工具参数错误：{field} {first.get('msg', '校验失败')}"
 
 
+def _validate_json_schema_arguments(
+    schema: dict[str, object], parsed: dict[str, object]
+) -> str | None:
+    """使用工具声明的原生 JSON Schema 校验参数字典，失败时返回可读中文提示。"""
+    from jsonschema import exceptions as jsonschema_exceptions
+    from jsonschema import validators
+
+    try:
+        validator_cls = validators.validator_for(schema)
+        validator = validator_cls(schema)
+        errors = sorted(
+            validator.iter_errors(parsed),
+            key=lambda err: [str(part) for part in err.absolute_path],
+        )
+    except jsonschema_exceptions.SchemaError as exc:
+        return f"工具参数 Schema 无效：{exc.message}"
+
+    if not errors:
+        return None
+
+    details: list[str] = []
+    for err in errors:
+        path = ".".join(str(part) for part in err.absolute_path) or "arguments"
+        details.append(f"{path}: {err.message}")
+    return f"参数校验失败（{'; '.join(details)}）"
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
-    """单个工具的元信息、Pydantic 参数模型、风险等级与执行函数。"""
+    """单个工具的元信息、参数 Schema（Pydantic 或原生 JSON Schema）、风险等级与执行函数。"""
 
     name: str
     description: str
-    args_model: type[BaseModel]
+    args_model: type[BaseModel] | None
     func: ToolFunction
     requires_approval: bool = False
     risk_tier: RiskTier | None = None
+    json_schema: dict[str, object] | None = None
+    untrusted_output: bool = False
+
+    def __post_init__(self) -> None:
+        if self.args_model is None and self.json_schema is None:
+            raise ValueError(f"ToolSpec '{self.name}' 需要提供 args_model 或 json_schema")
 
     @property
     def effective_risk_tier(self) -> RiskTier:
@@ -93,10 +127,19 @@ class ToolSpec:
 
     def to_openai_schema(self) -> dict[str, object]:
         """自动导出兼容 OpenAI Function Calling 的工具 JSON Schema。"""
-        raw_schema = self.args_model.model_json_schema()
-        cleaned = _strip_titles(raw_schema)
-        assert isinstance(cleaned, dict)
-        cleaned.setdefault("additionalProperties", False)
+        if self.json_schema is not None:
+            cleaned = _strip_titles(self.json_schema)
+            assert isinstance(cleaned, dict)
+            cleaned.setdefault("type", "object")
+            cleaned.setdefault("properties", {})
+        elif self.args_model is not None:
+            raw_schema = self.args_model.model_json_schema()
+            cleaned = _strip_titles(raw_schema)
+            assert isinstance(cleaned, dict)
+            cleaned.setdefault("additionalProperties", False)
+        else:
+            raise ValueError(f"ToolSpec '{self.name}' 缺少参数 Schema 定义")
+
         return {
             "type": "function",
             "function": {
@@ -144,12 +187,21 @@ class ToolRegistry:
         if spec is None:
             return display_arguments, None, f"未知工具 {name}"
 
-        try:
-            validated = spec.args_model.model_validate(parsed)
-        except ValidationError as exc:
-            return display_arguments, None, _format_validation_error(exc)
+        if spec.args_model is not None:
+            try:
+                validated = spec.args_model.model_validate(parsed)
+            except ValidationError as exc:
+                return display_arguments, None, _format_validation_error(exc)
 
-        return display_arguments, validated.model_dump(exclude_none=True), None
+            return display_arguments, validated.model_dump(exclude_none=True), None
+
+        if spec.json_schema is not None:
+            error_msg = _validate_json_schema_arguments(spec.json_schema, parsed)
+            if error_msg is not None:
+                return display_arguments, None, error_msg
+            return display_arguments, dict(parsed), None
+
+        return display_arguments, None, f"工具 {name} 缺少参数 Schema 定义"
 
     async def invoke_validated(
         self, spec: ToolSpec, validated_args: dict[str, object]
